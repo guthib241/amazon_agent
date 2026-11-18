@@ -30,15 +30,26 @@ from .fsutil import (
 from .keywords import brain
 from .keywords.importers import import_all, raw_files
 from .ledger import BudgetExceeded, Ledger
+from .listing.approve import approve_variant
 from .listing.export import paste_ready, review_report
 from .listing.writer import write_drafts
 from .llm import LLM, LLMBadOutput, LLMFatalError, LLMTemporaryError, LLMUnavailable
 from .logs import get_logger
-from .product.card import card_hash, facts_hash, load_card, missing_fields, normalise, writer_facts
+from .product.card import card_hash, facts_hash, load_card, missing_fields, normalise, save_card, writer_facts
 from .stores import rules_for
 
 log = get_logger("pipeline")
 MAX_ATTEMPTS = 3
+AUTO_RETRY_HOURS = 6
+
+
+def _hours_since(ts: str | None) -> float:
+    if not ts:
+        return 1e9
+    try:
+        return (datetime.now().astimezone() - datetime.fromisoformat(ts)).total_seconds() / 3600
+    except ValueError:
+        return 1e9
 
 
 @dataclass
@@ -166,7 +177,19 @@ class SeedsStep(Step):
         saved = read_json(sugg_path, {}) or {}
         if saved.get("facts_hash") != facts_hash(c) and ctx.llm is not None and ctx.llm.available:
             seeds = ai_tasks.propose_seeds(ctx.llm, writer_facts(c), store, c["language"], ctx.product)
-            atomic_write_json(sugg_path, {"facts_hash": facts_hash(c), "seeds": seeds})
+            saved = {"facts_hash": facts_hash(c), "seeds": seeds}
+            atomic_write_json(sugg_path, saved)
+        if ctx.settings.auto_seeds and saved.get("facts_hash") == facts_hash(c) and saved.get("seeds"):
+            terms = list(dict.fromkeys(s["term"].strip() for s in saved["seeds"] if s.get("term", "").strip()))[:15]
+            c["seed_words"] = terms
+            save_card(ctx.pdir, c)
+            ctx.ledger.event("seeds_auto", f"{len(terms)} seed terms accepted by auto mode", ctx.product)
+            activity.current().info(f"Accepted {len(terms)} suggested seed search terms by itself (auto mode)",
+                                    ", ".join(terms))
+            text = CHECKLIST.format(product=ctx.product, store=store.domain, raw=str(ctx.pdir / "raw"),
+                                    seeds="\n".join(f"  - {s}" for s in terms))
+            atomic_write_text(ctx.pdir / "DOWNLOAD_CHECKLIST.txt", text)
+            return StepResult("done", f"{len(terms)} seed search terms accepted automatically")
         return StepResult("waiting_user", f"Confirm seed search terms: amazon_agent seeds {ctx.product}")
 
     def outputs_exist(self, ctx):
@@ -182,7 +205,8 @@ class FilesStep(Step):
     def run(self, ctx):
         files = raw_files(ctx.pdir / "raw")
         if not files:
-            return StepResult("waiting_user", f"Download keyword files: see {ctx.pdir / 'DOWNLOAD_CHECKLIST.txt'}")
+            return StepResult("waiting_user", "Add keyword files from Seller Central: the Keyword files tab (or "
+                                              f"{ctx.pdir / 'DOWNLOAD_CHECKLIST.txt'}) says which ones")
         return StepResult("done", f"Found {len(files)} keyword file{'s' if len(files) != 1 else ''}")
 
 
@@ -400,8 +424,42 @@ class ApprovalStep(Step):
         rows = read_csv_dicts(ctx.pdir / "log" / "listing_versions.csv")
         if any(r.get("draft_version") == version for r in rows):
             return StepResult("done", f"Draft {version} approved")
+        if ctx.settings.auto_approve:
+            label, why = pick_for_auto_approve(ctx.drafts / version)
+            if label:
+                approve_variant(ctx.pdir, ctx.product, version, label, ctx.ledger,
+                                note=f"auto-approved: {why}", approved_by="agent (auto-approve)")
+                activity.current().info(f"Approved draft {label} by itself (auto mode): {why}",
+                                        "Paste it into Seller Central yourself; the agent never changes your Amazon listing.")
+                return StepResult("done", f"Draft {version} {label} approved automatically")
+            return StepResult("waiting_user", f"Draft {version} is ready, but no draft passed every check, so it "
+                                              f"waits for you ({why})")
         return StepResult("waiting_user", f"Draft {version} is ready for you to approve "
                                           f"(Drafts tab, or: amazon_agent approve {ctx.product})")
+
+
+def pick_for_auto_approve(vdir: Path) -> tuple[str | None, str]:
+    """Choose a draft only if it passes every rule AND the final review found nothing unsupported.
+    Order: the review's recommendation first, then fewest warnings."""
+    data = read_json(vdir / "variants.json", {}) or {}
+    review = read_json(vdir / "review.json", None)
+    reviewed = {v.get("label"): v for v in (review or {}).get("variants", [])}
+    ok = []
+    for v in data.get("variants", []):
+        if v["report"]["errors"]:
+            continue
+        rv = reviewed.get(v["label"])
+        if rv and (rv.get("unsupported_statements") or rv.get("keyword_stuffing")):
+            continue
+        ok.append(v)
+    if not ok:
+        return None, "every draft has a rule problem or a review warning"
+    rec = (review or {}).get("recommended")
+    ok.sort(key=lambda v: (v["label"] != rec, len(v["report"]["warnings"]), v["label"]))
+    best = ok[0]
+    if review and best["label"] == rec:
+        return best["label"], "passes every rule and the final review recommends it"
+    return best["label"], f"passes every rule with the fewest warnings ({len(best['report']['warnings'])})"
 
 
 STEPS: list[Step] = [CardStep(), SeedsStep(), FilesStep(), ImportStep(), RelevanceStep(), ScoreStep(), PlanStep(),
@@ -428,7 +486,12 @@ def run_product(ctx: Ctx) -> tuple[str, str]:
             if row.status == "done" and step.outputs_exist(ctx):
                 continue
             if row.status == "failed" and row.attempts >= MAX_ATTEMPTS:
-                return "failed", f"{step.name}: {row.message} (after fixing, run: amazon_agent retry {ctx.product})"
+                if ctx.settings.auto_retry and _hours_since(row.finished_at) >= AUTO_RETRY_HOURS:
+                    led.reset_steps(ctx.product, step.name)
+                    activity.current().emit("info", "Trying a failed step again by itself (auto mode)",
+                                            detail=row.message or "", product=ctx.product, step=step.name)
+                else:
+                    return "failed", f"{step.name}: {row.message} (after fixing, run: amazon_agent retry {ctx.product})"
         attempts = led.start_step(ctx.product, step.name, fp)
         ctx.say(f"  {ctx.product}: {step.name}...")
         act = activity.current()
@@ -476,7 +539,7 @@ def run_product(ctx: Ctx) -> tuple[str, str]:
         log.info("%s/%s -> %s: %s", ctx.product, step.name, res.status, res.message)
         if res.status != "done":
             return res.status, res.message
-    return "complete", "all steps done"
+    return "complete", "All steps done"
 
 
 def list_products(settings: Settings) -> list[str]:
@@ -496,7 +559,7 @@ def last_known_state(ledger: Ledger, slug: str) -> tuple[str, str]:
                 return r.status, r.message or ""
             label = activity.STEP_TEXT.get(name, name)
             return r.status, f"{label}: {r.message or r.status.replace('_', ' ')}"
-    return "complete", "all steps done"
+    return "complete", "All steps done"
 
 
 def write_status(settings: Settings, ledger: Ledger, results: dict[str, tuple[str, str]]) -> Path:

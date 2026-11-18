@@ -47,6 +47,9 @@
     upload: '<path d="M12 16V5M7.5 9.5 12 5l4.5 4.5M5 19h14"/>',
     copy: '<rect x="8" y="8" width="11" height="11" rx="2"/><path d="M5 15V6a1 1 0 0 1 1-1h9"/>',
     dash: '<path d="M7 12h10"/>',
+    chip: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2.5V6M15 2.5V6M9 18v3.5M15 18v3.5M2.5 9H6M2.5 15H6M18 9h3.5M18 15h3.5"/>',
+    lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+    bolt: '<path d="M13 3 5 13.5h6L10 21l8-10.5h-6z"/>',
   };
   function icon(name) {
     const span = h("span", { class: "ico", "aria-hidden": "true" });
@@ -78,6 +81,7 @@
     const hr = new Date().getHours();
     return hr < 5 ? "Working late" : hr < 12 ? "Good morning" : hr < 18 ? "Good afternoon" : "Good evening";
   }
+  const localDay = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
   const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 
   // ------------------------------------------------------------------ API
@@ -172,6 +176,7 @@
     box.replaceChildren(
       h("div", { class: "row" }, h("span", { class: "dot " + ai[0] }), ai[1]),
       h("div", { class: "row" }, h("span", { class: "dot ok" }), "Sandbox on"),
+      h("div", { class: "row" }, h("span", { class: "dot " + (autoOn(st) ? "clay" : "") }), autoOn(st) ? "Auto mode on" : "Auto mode off"),
       h("div", { class: "row" }, h("span", { class: "dot " + (st.schedule.installed ? "ok" : "") }),
         st.schedule.installed ? "Scheduled" : "Not scheduled"),
       h("div", { class: "row faint" }, `Version ${st.version}`));
@@ -202,6 +207,8 @@
       h("button", { class: "btn primary", disabled: st.products.length ? null : true,
         onclick: e => busy(e.target, "Starting…", startRun) }, icon("play"), "Run now"));
   }
+  const AUTO_KEYS = ["auto_seeds", "auto_approve", "auto_retry", "auto_run_on_files"];
+  const autoOn = st => AUTO_KEYS.some(k => st.settings[k]);
   async function startRun(product) {
     try {
       await post("/api/run", typeof product === "string" ? { product } : {});
@@ -249,7 +256,7 @@
     window.scrollTo(0, 0);
     if (!S.state.key.set && !localStorage.getItem("skipKey") && page !== "settings") return pageSetup(root);
     const pages = { home: pageHome, products: pageProducts, product: () => pageProduct(root, parts[1], parts[2] || "overview"),
-                    new: pageNew, activity: pageActivity, settings: pageSettings };
+                    new: pageNew, activity: pageActivity, agent: pageAgent, settings: pageSettings };
     (pages[page] || pageHome)(root);
   }
   window.addEventListener("hashchange", route);
@@ -281,7 +288,7 @@
       h("div", { class: "tracker-head" },
         title ? h("div", {}, h("div", { class: "tracker-title", text: p.product_name || p.slug }),
           h("div", { class: "tracker-sub", text: `${p.brand} on ${p.store}` }))
-          : h("div", { class: "tracker-sub", text: mine ? "Working now" : p.state === "complete" ? "All steps done" : "Progress" }),
+          : h("div", { class: "tracker-sub", text: mine ? "Working now" : p.state === "complete" ? "Up to date" : "Progress" }),
         h("div", { class: "tracker-meta" },
           mine ? h("div", {}, h("span", { class: "pulse" }), " Live") : h("div", { text: `${p.done_steps} of 10 steps done` }),
           since ? h("div", { class: "num", "data-since": since }) : null)),
@@ -467,7 +474,8 @@
       const last = s.run.last_run;
       head.replaceChildren(h("div", {}, h("h1", { text: greeting() }),
         h("p", { text: s.products.length ? `${plural(s.products.length, "product")}. ` + (s.run.live ? "The agent is working now." :
-          last && last.finished_at ? `Last run finished ${shortTime(last.finished_at)}.` : "No runs yet.") : "Let's add your first product." })));
+          last && last.finished_at ? `Last run finished ${shortTime(last.finished_at)}.` : "No runs yet.")
+          + (autoOn(s) ? " Auto mode is on, so it only stops for things it can't do by itself." : "") : "Let's add your first product." })));
       const p = focusProduct();
       trackBox.replaceChildren(p ? tracker(p) : h("div", { class: "panel" },
         h("h2", { text: "Add your first product" }),
@@ -702,7 +710,7 @@
 
   function tabHistory(body, d, slug, reload) {
     const last = d.versions[d.versions.length - 1];
-    const pubDate = h("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
+    const pubDate = h("input", { type: "date", value: localDay() });
     body.append(h("div", { class: "panel" }, h("div", { class: "panel-head" }, h("h3", { text: "Approved versions" })),
       d.versions.length ? h("table", { class: "rows" },
         h("thead", {}, h("tr", {}, ["Approved", "Draft", "Title", "Published"].map(t => h("th", { text: t })))),
@@ -716,7 +724,7 @@
     const labels = { sessions: "Sessions", page_views: "Page views", units_ordered: "Units ordered", conversion_pct: "Conversion %",
       rating: "Star rating", review_count: "Reviews", best_sellers_rank: "Best Sellers Rank", badge_seen_for_target_queries: "Amazon's Choice seen for", notes: "Notes" };
     const inputs = {};
-    const form = h("div", { class: "grid2" }, h("label", { class: "field" }, h("span", { text: "Date" }), inputs.date = h("input", { type: "date", value: new Date().toISOString().slice(0, 10) })),
+    const form = h("div", { class: "grid2" }, h("label", { class: "field" }, h("span", { text: "Date" }), inputs.date = h("input", { type: "date", value: localDay() })),
       d.metrics_fields.map(f => h("label", { class: "field" }, h("span", { text: labels[f] || f }), inputs[f] = h("input", { type: "text" }))));
     body.append(h("div", { class: "panel" }, h("div", { class: "panel-head" }, h("h3", { text: "Results after each version" })),
       h("p", { class: "muted", text: "Copy the numbers from Seller Central > Reports > Business Reports once a week. This turns your launch into its own case study." }),
@@ -884,6 +892,65 @@
       h("div", { class: "panel" }, feedEl));
   }
 
+  // ---------------- agent page
+  async function pageAgent(root) {
+    crumb({ text: "Agent" });
+    const head = h("div", { class: "page-head" });
+    const body = h("div");
+    root.append(head, body);
+    const drawHead = () => {
+      const st = S.state, run = st.run;
+      const status = st.paused ? "Paused. Press Resume to let it continue." : run.live ? `Working now: ${run.step_text || "starting"}.`
+        : run.last_run && run.last_run.finished_at ? `Idle. Last run finished ${shortTime(run.last_run.finished_at)}.` : "Idle. No runs yet.";
+      head.replaceChildren(h("div", {}, h("h1", { text: "Agent" }), h("p", { text: status })),
+        h("a", { class: "btn", href: "#/settings" }, "Change settings"));
+    };
+    const draw = async () => {
+      let a;
+      try { a = await api("/api/agent"); } catch (e) { body.replaceChildren(h("p", { text: e.message })); return; }
+      const auto = a.automation;
+      body.replaceChildren(
+        h("div", { class: "cols", style: "margin-top:0" },
+          h("div", { class: "panel" }, h("div", { class: "panel-head" }, h("h3", { text: "Does by itself" }),
+            h("span", { class: "tag " + (auto.some(x => x.on) ? "clay" : ""), text: auto.some(x => x.on) ? "Auto mode on" : "Auto mode off" })),
+            h("ul", { class: "promise", style: "margin:0" }, auto.map(x => h("li", {}, h("span", { class: "st " + (x.on ? "ok" : "idle") }, icon(x.on ? "check" : "dash")),
+              h("span", { class: x.on ? "" : "muted", text: x.text + (x.on ? "" : " (off: waits for you)") }))))),
+          h("div", { class: "panel" }, h("div", { class: "panel-head" }, h("h3", { text: "Always waits for you" })),
+            h("ul", { class: "promise", style: "margin:0" }, a.always_manual.map(t => h("li", {}, icon("lock"), h("span", { text: t })))))),
+        h("div", { class: "panel", style: "margin-top:18px" },
+          h("div", { class: "panel-head" }, h("h3", { text: "Jobs and the model each one uses" }),
+            h("span", { class: "muted small", text: a.share_keyword_text ? "Keyword text is shared with the AI model" : "Keyword text sharing is off" })),
+          h("table", { class: "rows" },
+            h("thead", {}, h("tr", {}, ["Job", "Model", "Calls", "Saved answers", "Cost", "Last used"].map(t => h("th", { text: t })))),
+            h("tbody", {}, a.jobs.map(j => h("tr", {},
+              h("td", { text: j.label }),
+              h("td", {}, j.model ? h("span", { class: "tag clay", text: modelLabel(j.model) }) : h("span", { class: "tag", text: "Off" })),
+              h("td", { class: "num", text: j.calls }), h("td", { class: "num muted", text: j.saved }),
+              h("td", { class: "num", text: money(j.usd) }), h("td", { class: "muted", text: j.last_ts ? shortTime(j.last_ts) : "Never" })))))),
+        h("div", { class: "panel" },
+          h("div", { class: "panel-head" }, h("h3", { text: "Models" })),
+          h("table", { class: "rows" },
+            h("thead", {}, h("tr", {}, ["Model", "Status", "Used for", "Price per million tokens", "Spent"].map(t => h("th", { text: t })))),
+            h("tbody", {}, a.models.map(m => h("tr", {},
+              h("td", {}, h("b", { text: m.name })),
+              h("td", {}, m.status === "in_use" ? h("span", { class: "tag ok", text: "In use" }) : m.status === "blocked"
+                ? h("span", { class: "tag err", text: "Blocked" }) : h("span", { class: "tag", text: "Not used" })),
+              h("td", { class: "muted", text: m.status === "blocked" ? m.why : (m.uses.length ? m.uses.join(", ") : "Nothing right now") }),
+              h("td", { class: "num muted", text: m.price_in !== undefined ? `$${m.price_in} in, $${m.price_out} out` : "" }),
+              h("td", { class: "num", text: m.status === "blocked" ? "" : money(m.usd) })))))),
+        h("div", { class: "panel" }, h("h3", { text: "Work done on your PC without any AI model" }),
+          h("p", { class: "muted", text: "These parts cost nothing and send nothing anywhere." }),
+          h("div", { class: "seeds" }, a.no_ai_work.map(t => h("span", { class: "tag", text: t })))));
+    };
+    drawHead(); await draw();
+    let lastCalls = S.state.budget.by_model.reduce((n, m) => n + m.calls, 0);
+    S.live = () => {
+      drawHead();
+      const calls = S.state.budget.by_model.reduce((n, m) => n + m.calls, 0);
+      if (calls !== lastCalls) { lastCalls = calls; draw(); }
+    };
+  }
+
   // ---------------- settings
   function pageSettings(root) {
     crumb({ text: "Settings" });
@@ -928,6 +995,21 @@
     const saveSettings = async (btn, body, label = "Saved") => busy(btn, "Saving…", async () => {
       try { await post("/api/settings", body); toast(label); } catch (err) { toast(err.message, true); }
     });
+    const autoBoxes = {};
+    const AUTO_TEXT = {
+      auto_seeds: ["Accept suggested seed search terms", "Uses the AI's seed terms without asking. You can still change them later."],
+      auto_approve: ["Approve the best draft by itself", "Only a draft that passes every rule and the final review. You still paste it into Seller Central."],
+      auto_retry: ["Retry failed steps", "Tries a failed step again after 6 hours instead of waiting for you."],
+      auto_run_on_files: ["Run when I add keyword files", "Starts a run a few seconds after you drop files in the app."],
+    };
+    const master = h("input", { type: "checkbox" });
+    const syncMaster = () => {
+      const on = AUTO_KEYS.filter(k => autoBoxes[k].checked).length;
+      master.checked = on === AUTO_KEYS.length; master.indeterminate = on > 0 && on < AUTO_KEYS.length;
+    };
+    AUTO_KEYS.forEach(k => { autoBoxes[k] = h("input", { type: "checkbox", checked: cfg[k] ? true : null, onchange: syncMaster }); });
+    master.addEventListener("change", () => { AUTO_KEYS.forEach(k => { autoBoxes[k].checked = master.checked; }); syncMaster(); });
+    syncMaster();
     const schedText = h("span", { class: "muted" });
     const schedTime = h("input", { type: "time", value: "02:30", style: "width:130px" });
     const sandboxW = st.sandbox.worker;
@@ -935,6 +1017,16 @@
 
     root.append(h("div", { class: "page-head" }, h("div", {}, h("h1", { text: "Settings" }), h("p", { text: "Changes apply to the next run." }))),
       h("div", { class: "panel" }, h("h2", { text: "Anthropic API key" }), keyBox),
+      h("div", { class: "panel" }, h("h2", { text: "Automation" }),
+        h("p", { class: "muted", text: "Let the agent decide things by itself instead of waiting for you. Spending limits and every rule check still apply." }),
+        h("label", { class: "check", style: "padding-bottom:12px;border-bottom:1px solid var(--line)" }, master,
+          h("span", {}, h("b", { text: "Don't wait for me" }), h("span", { class: "muted small", text: "Turns on everything below." }))),
+        AUTO_KEYS.map(k => h("label", { class: "check", style: "margin-left:26px" }, autoBoxes[k],
+          h("span", {}, h("b", { text: AUTO_TEXT[k][0] }), h("span", { class: "muted small", text: AUTO_TEXT[k][1] })))),
+        h("div", { class: "actions" }, h("button", { class: "btn primary", onclick: e => saveSettings(e.target,
+          Object.fromEntries(AUTO_KEYS.map(k => [k, autoBoxes[k].checked])), "Automation saved") }, "Save automation"),
+          h("a", { href: "#/agent", class: "small" }, "See what the agent does by itself")),
+        h("p", { class: "faint small", style: "margin-top:12px", text: "Always waits for you: downloading files from Seller Central, naming proof for claims, and anything that changes your Amazon listing." })),
       h("div", { class: "panel" }, h("h2", { text: "AI models" }),
         h("p", { class: "muted", text: "Only Haiku, Sonnet and Opus can be chosen. Fable models are blocked." }),
         h("div", { class: "grid2" },

@@ -387,6 +387,18 @@ class Ledger:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def spending_by_purpose(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT purpose, model,
+                          SUM(CASE WHEN status!='cached' THEN 1 ELSE 0 END) AS calls,
+                          SUM(CASE WHEN status='cached' THEN 1 ELSE 0 END) AS cache_hits,
+                          SUM(CASE WHEN status IN ('reserved','unknown_charge') THEN reserved_usd ELSE cost_usd END) AS usd,
+                          MAX(ts) AS last_ts
+                   FROM llm_calls GROUP BY purpose, model ORDER BY last_ts DESC"""
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def spending_by_product(self) -> list[dict]:
         with self._lock:
             rows = self._conn.execute(

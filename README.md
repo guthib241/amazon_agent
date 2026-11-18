@@ -47,7 +47,9 @@ Everything also works from the command line: `agent.bat new | run | status | app
 - **Home:** the 10-step progress bar for the product that needs you, AI spending against your limit, what's waiting for you, and the live activity feed.
 - **Activity:** every step as it happens, in plain words: files read, keywords checked, which model was asked, how long it took and what it cost, and rule problems being fixed. The agent's own code writes these lines, so the feed costs no AI credits.
 - **Products:** one page per product with Overview, Keyword files, Keywords, Drafts, History and Product card tabs.
-- **Settings:** API key (test, replace, remove), models (Haiku, Sonnet, Opus only), spending limits (never above $100), what the AI model sees, schedule, sandbox, dark or light theme, pause.
+- **Agent:** what the agent does by itself and what always waits for you, every AI job with the model it uses (calls, cost, last used), and which models are in use, not used or blocked.
+- **Settings:** API key (test, replace, remove), **Automation** ("Don't wait for me": accept seed terms, approve the best draft, retry failed steps, run when files are added), models (Haiku, Sonnet, Opus only), spending limits (never above $100), what the AI model sees, schedule, sandbox, dark or light theme, pause.
+- Auto mode never touches your Amazon account: downloading files, naming proof for claims and putting a listing on Amazon always stay with you.
 - Errors show as a banner with the fix, for example "Couldn't connect to the AI service" or "The AI service refused the API key".
 
 ### Sandbox and privacy
@@ -106,6 +108,7 @@ amazon_agent/
 
 - [x] Research 1-5, policies index, compliance rules
 - [x] Version 0.1 of the agent (phase 1, offline brain): intake, seed terms, importers, relevance, scoring, intent groups, brand-first writer with 3 variants, rule checker with repair ladder, Opus review, approval, version and metrics logs, cross-product check, resume after restart, $100 hard cap, Windows scheduled task
+- [x] Version 0.3: automation switches (auto mode) and the Agent page (jobs, models, costs)
 - [x] Control panel (version 0.2): live activity, progress and spending bars, first-start key setup in Windows Credential Manager, settings, drafts and approval, sandboxed worker
 - [ ] Gap: Reddit is blocked in the research environment; non-English firsthand posts with numbers are scarce
 - [ ] Phase 3: SP-API read-only (Top Search Terms, SQP, Product Type Definitions limits, weekly scorecard)

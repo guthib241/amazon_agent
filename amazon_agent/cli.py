@@ -348,6 +348,12 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\nStopped. Everything finished so far is saved; the next run continues from here.")
         return 130
+    except BrokenPipeError:  # output piped into something that closed early (e.g. | more)
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+        return 0
     except Exception as exc:  # overnight runs have no console: make sure it lands in data/logs/agent.log
         import logging
 

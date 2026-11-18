@@ -54,6 +54,34 @@ CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; c
                  ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
 
 
+# Every job the AI model can do, with the model tier it uses (see ai_tasks.py).
+JOBS = [
+    ("judge_relevance", "Check which keywords fit your product", "fast"),
+    ("cluster_intents", "Group keywords by what shoppers want", "fast"),
+    ("extract_card", "Sort your notes into a product card", "main"),
+    ("propose_seeds", "Suggest seed search terms", "main"),
+    ("write_listings", "Write 3 listing drafts", "main"),
+    ("repair_listing_main", "Fix rule problems in a draft", "main"),
+    ("repair_listing_strong", "Last-chance fix for a stubborn draft", "strong"),
+    ("review_listings", "Final review of the 3 drafts", "strong"),
+    ("doctor_ping", "Connection test", "fast"),
+]
+BLOCKED_MODELS = [
+    {"id": "claude-fable-5-2", "name": "Fable 5.2", "why": "Blocked by your rule: no Fable models."},
+    {"id": "claude-mythos", "name": "Mythos", "why": "Blocked: same family as Fable, and not offered to the public."},
+]
+NO_AI_WORK = [
+    "Reading your keyword files", "Scoring and ranking keywords", "Keeping other brands out",
+    "Checking every rule (title length, banned words, claims, numbers)", "Packing backend search terms",
+    "The live activity feed", "Spending limits and saved answers",
+]
+ALWAYS_MANUAL = [
+    "Downloading keyword files from Seller Central (the agent never logs in or scrapes)",
+    "Naming the proof document for claims such as BPA free or waterproof",
+    "Putting a listing on Amazon: you paste it yourself. When the Amazon API is added later, every change still needs your click.",
+]
+
+
 class ApiError(Exception):
     def __init__(self, status: int, message: str, **extra):
         super().__init__(message)
@@ -91,6 +119,8 @@ class AgentUI:
         self.port = 0
         self._schedule_cache: tuple[float, dict] | None = None
         self.httpd: ThreadingHTTPServer | None = None
+        self._auto_timer: threading.Timer | None = None
+        self.auto_run_delay_s = 4.0
         self.started_at = datetime.now().astimezone().isoformat(timespec="seconds")
 
     # ------------------------------------------------------------ helpers
@@ -160,11 +190,22 @@ class AgentUI:
                           "message": (r.message if r else "") or ""})
         state, msg = last_known_state(self.ledger, slug)
         current = next((st["name"] for st in steps if st["status"] != "done"), None)
+        nxt = self.next_action(slug, current, state, s, msg)
+        if state == "complete":
+            versions = read_csv_dicts(pdir / "log" / "listing_versions.csv")
+            last = versions[-1] if versions else None
+            if last and not last.get("published_on"):
+                who = "The agent approved" if last.get("approved_by", "").startswith("agent") else "You approved"
+                msg = (f"{who} draft {last['draft_version']} {last['variant']}. Paste it into Seller Central, "
+                       f"then mark it as published.")
+                nxt = {"text": "Mark as published", "tab": "history"}
+            else:
+                msg = "Up to date. Add fresh keyword files any time and the agent refreshes the drafts."
         return {
             "slug": slug, "brand": card["brand"], "product_name": card["product_name"], "store": card["store"],
             "language": card["language"], "language_name": LANGUAGE_NAMES.get(card["language"], card["language"]),
             "steps": steps, "state": state, "message": msg,
-            "next": self.next_action(slug, current, state, s, msg),
+            "next": nxt,
             "done_steps": sum(1 for st in steps if st["status"] == "done"),
             "latest_version": latest_version(pdir),
         }
@@ -248,6 +289,8 @@ class AgentUI:
             "settings": {"model_fast": s.model_fast, "model_main": s.model_main, "model_strong": s.model_strong,
                          "budget_total_usd": s.budget_total_usd, "budget_daily_usd": s.budget_daily_usd,
                          "share_keyword_text": s.share_keyword_text, "strong_review": s.strong_review,
+                         "auto_seeds": s.auto_seeds, "auto_approve": s.auto_approve, "auto_retry": s.auto_retry,
+                         "auto_run_on_files": s.auto_run_on_files,
                          "choices": model_choices()},
             "last_error": self.last_error(),
             "schedule": self.schedule_status(),
@@ -258,6 +301,75 @@ class AgentUI:
             "platform": platform.system(),
             "data_dir": str(s.data_dir),
         }
+
+    # ------------------------------------------------------------ agent page
+    def job_model(self, s: Settings, purpose: str, tier: str) -> str:
+        if tier == "fast":
+            return s.model_fast
+        if tier == "main":
+            return s.model_main
+        if purpose == "review_listings":
+            return s.model_strong if (s.model_strong and s.strong_review) else ""
+        return s.model_strong
+
+    def agent_info(self) -> dict:
+        from ..llm import pricing
+
+        s = self.settings()
+        stats: dict = {}
+        for r in self.ledger.spending_by_purpose():
+            st = stats.setdefault(r["purpose"], {"calls": 0, "cache_hits": 0, "usd": 0.0, "last_ts": None, "models": []})
+            st["calls"] += r["calls"] or 0
+            st["cache_hits"] += r["cache_hits"] or 0
+            st["usd"] += r["usd"] or 0
+            st["last_ts"] = max(filter(None, [st["last_ts"], r["last_ts"]]), default=None)
+            st["models"].append(r["model"])
+        jobs = []
+        for purpose, label, tier in JOBS:
+            model = self.job_model(s, purpose, tier)
+            st = stats.get(purpose, {})
+            jobs.append({"purpose": purpose, "label": label, "tier": tier, "model": model,
+                         "model_name": activity.model_name(model) if model else "",
+                         "calls": st.get("calls", 0), "saved": st.get("cache_hits", 0),
+                         "usd": round(st.get("usd", 0.0), 6), "last_ts": st.get("last_ts")})
+        models = []
+        for mid, price in pricing.PRICES.items():
+            uses = [j["label"] for j in jobs if j["model"] == mid]
+            spent = sum(r["usd"] or 0 for r in self.ledger.spending_by_model() if r["model"] == mid)
+            models.append({"id": mid, "name": mid.replace("claude-", "").replace("-5-5", " 5.5").title(),
+                           "status": "in_use" if uses else "not_used", "uses": uses, "usd": round(spent, 6),
+                           "price_in": price.input, "price_out": price.output})
+        for b in BLOCKED_MODELS:
+            models.append({**b, "status": "blocked", "uses": [], "usd": 0})
+        automation = [
+            {"key": "auto_seeds", "on": s.auto_seeds, "text": "Accept the suggested seed search terms"},
+            {"key": "auto_approve", "on": s.auto_approve,
+             "text": "Approve the best draft that passes every rule and the final review"},
+            {"key": "auto_retry", "on": s.auto_retry, "text": "Try failed steps again after 6 hours"},
+            {"key": "auto_run_on_files", "on": s.auto_run_on_files, "text": "Start a run as soon as you add keyword files"},
+        ]
+        return {"jobs": jobs, "models": models, "automation": automation, "always_manual": ALWAYS_MANUAL,
+                "no_ai_work": NO_AI_WORK, "share_keyword_text": s.share_keyword_text}
+
+    def _maybe_auto_run(self, slug: str) -> None:
+        """Auto mode: start a run a few seconds after the last file is added (several files = one run)."""
+        s = self.settings()
+        if not s.auto_run_on_files:
+            return
+        if self._auto_timer is not None:
+            self._auto_timer.cancel()
+
+        def go():
+            try:
+                self.start_run(slug)
+                activity.Activity(self.ledger, None).emit("info", "Started a run by itself because new keyword "
+                                                                  "files were added (auto mode)", product=slug)
+            except ApiError as exc:
+                log.info("auto-run skipped: %s", exc.message)
+
+        self._auto_timer = threading.Timer(self.auto_run_delay_s, go)
+        self._auto_timer.daemon = True
+        self._auto_timer.start()
 
     # ------------------------------------------------------------ product detail
     def product_detail(self, slug: str) -> dict:
@@ -454,6 +566,7 @@ class AgentUI:
         atomic_write_bytes(target, data)
         self.ledger.event("file_added", f"{kind}/{name} ({len(data)} bytes)", slug)
         activity.Activity(self.ledger, None).emit("info", f"Added keyword file {name}", product=slug)
+        self._maybe_auto_run(slug)
         return {"ok": True, "path": f"{kind}/{name}"}
 
     def delete_file(self, slug: str, rel: str) -> dict:
@@ -642,6 +755,8 @@ def _make_handler(app: AgentUI):
                     return self._stream(int((q.get("after") or ["0"])[0]))
                 if url.path == "/api/stores":
                     return self._json(200, app.stores())
+                if url.path == "/api/agent":
+                    return self._json(200, app.agent_info())
                 m = re.fullmatch(r"/api/products/([\w\-]+)", url.path)
                 if m:
                     return self._json(200, app.product_detail(m.group(1)))

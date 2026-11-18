@@ -71,6 +71,12 @@ class Settings:
     budget_daily_usd: float = 10.0
     share_keyword_text: bool = True            # send keyword text (never metrics) to the AI model
     strong_review: bool = True                 # Opus checks the 3 drafts once per writing run
+    # Automation (all off by default). These cover decisions inside the agent only. Anything that would
+    # change the seller's Amazon account always waits for a person (Amazon Agent Policy; CLAUDE.md).
+    auto_seeds: bool = False                   # accept the suggested seed search terms
+    auto_approve: bool = False                 # approve the best draft that passes every check
+    auto_retry: bool = False                   # retry failed steps once they are 6+ hours old
+    auto_run_on_files: bool = False            # start a run as soon as keyword files are added in the app
     request_timeout_s: float = 600.0
 
     @property
@@ -115,7 +121,8 @@ class Settings:
 
 
 UI_SETTING_KEYS = ("model_fast", "model_main", "model_strong", "budget_total_usd", "budget_daily_usd",
-                   "share_keyword_text", "strong_review")
+                   "share_keyword_text", "strong_review", "auto_seeds", "auto_approve", "auto_retry",
+                   "auto_run_on_files")
 
 
 def ui_settings_path(data_dir: Path) -> Path:
@@ -223,6 +230,10 @@ def load_settings(root: Path | None = None, env_file: Path | None = None, **over
         budget_daily_usd=min(daily, HARD_CEILING_USD),
         share_keyword_text=_env_bool("LLM_SHARE_KEYWORD_TEXT", True),
         strong_review=_env_bool("LLM_STRONG_REVIEW", True),
+        auto_seeds=_env_bool("AGENT_AUTO_SEEDS", False),
+        auto_approve=_env_bool("AGENT_AUTO_APPROVE", False),
+        auto_retry=_env_bool("AGENT_AUTO_RETRY", False),
+        auto_run_on_files=_env_bool("AGENT_AUTO_RUN_ON_FILES", False),
     )
     values.update(validate_ui_settings(_read_ui_settings(data_dir)))
     values.update(overrides)

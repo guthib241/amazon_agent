@@ -43,6 +43,8 @@ def approve_variant(pdir: Path, product: str, version: str, label: str, ledger: 
         approved_by, "", note,
     ])
     ledger.event("approved", f"{version} variant {label}", product)
+    # Show the approval step as done right away (the next run confirms it).
+    ledger.finish_step(product, "approval", "done", f"Draft {version} approved")
     return out
 
 

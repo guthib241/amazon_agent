@@ -224,3 +224,67 @@ def test_sandbox_blocks_everything_but_data_folder_and_anthropic(tmp_path):
         assert not any(outside.iterdir())
     finally:
         shutil.rmtree(outside, ignore_errors=True)
+
+
+def test_automation_settings_and_agent_page(ui):
+    r = call(ui, "/api/settings", "POST", {"auto_seeds": True, "auto_approve": True, "auto_retry": False,
+                                           "auto_run_on_files": True})
+    assert r[0] == 200
+    st = js(call(ui, "/api/state"))["settings"]
+    assert st["auto_seeds"] and st["auto_approve"] and not st["auto_retry"] and st["auto_run_on_files"]
+    a = js(call(ui, "/api/agent"))
+    jobs = {j["purpose"]: j for j in a["jobs"]}
+    assert jobs["judge_relevance"]["model"] == "claude-haiku-5-5"
+    assert jobs["write_listings"]["model"] == "claude-sonnet-5-5"
+    assert jobs["review_listings"]["model"] == "claude-opus-5-5"
+    models = {m["name"]: m for m in a["models"]}
+    assert models["Fable 5.2"]["status"] == "blocked" and models["Haiku 5.5"]["status"] == "in_use"
+    assert {x["key"]: x["on"] for x in a["automation"]}["auto_approve"] is True
+    assert any("Amazon" in t for t in a["always_manual"])
+    # switching Opus off shows its jobs as off and Opus as not used
+    call(ui, "/api/settings", "POST", {"model_strong": "off"})
+    a = js(call(ui, "/api/agent"))
+    jobs = {j["purpose"]: j for j in a["jobs"]}
+    assert jobs["review_listings"]["model"] == "" and jobs["repair_listing_strong"]["model"] == ""
+    assert {m["name"]: m for m in a["models"]}["Opus 5.5"]["status"] == "not_used"
+
+
+def test_agent_page_counts_calls_per_job(ui):
+    s = ui.settings()
+    slug = js(call(ui, "/api/products", "POST", {"card": CARD}))["slug"]
+    shutil.copy(SAMPLES / "poe_search_terms.csv", s.products_dir / slug / "raw" / "poe")
+    run_all(s, ui.ledger, LLM(s, ui.ledger, transport=FakeTransport()))
+    jobs = {j["purpose"]: j for j in js(call(ui, "/api/agent"))["jobs"]}
+    assert jobs["judge_relevance"]["calls"] == 1 and jobs["judge_relevance"]["usd"] > 0
+    assert jobs["write_listings"]["calls"] == 1 and jobs["review_listings"]["calls"] == 1
+
+
+def test_adding_files_starts_a_run_in_auto_mode(ui):
+    started = []
+    ui.start_run = lambda slug=None: started.append(slug) or {"ok": True}
+    ui.auto_run_delay_s = 0.1
+    slug = js(call(ui, "/api/products", "POST", {"card": CARD}))["slug"]
+    data = (SAMPLES / "poe_search_terms.csv").read_bytes()
+    call(ui, f"/api/products/{slug}/files?kind=poe&name=a.csv", "POST", raw=data)
+    import time
+    time.sleep(0.4)
+    assert started == []                       # off by default
+    call(ui, "/api/settings", "POST", {"auto_run_on_files": True})
+    call(ui, f"/api/products/{slug}/files?kind=poe&name=b.csv", "POST", raw=data)
+    call(ui, f"/api/products/{slug}/files?kind=poe&name=c.csv", "POST", raw=data)
+    time.sleep(0.5)
+    assert started == [slug]                   # two files, one run
+
+
+def test_approval_shows_done_immediately(ui):
+    s = ui.settings()
+    slug = js(call(ui, "/api/products", "POST", {"card": CARD}))["slug"]
+    shutil.copy(SAMPLES / "poe_search_terms.csv", s.products_dir / slug / "raw" / "poe")
+    run_all(s, ui.ledger, LLM(s, ui.ledger, transport=FakeTransport()))
+    call(ui, f"/api/products/{slug}/approve", "POST", {"version": "v001", "label": "A"})
+    p = next(x for x in js(call(ui, "/api/state"))["products"] if x["slug"] == slug)
+    assert p["state"] == "complete" and p["next"] == {"text": "Mark as published", "tab": "history"}
+    assert "mark it as published" in p["message"]
+    call(ui, f"/api/products/{slug}/published", "POST", {})
+    p = next(x for x in js(call(ui, "/api/state"))["products"] if x["slug"] == slug)
+    assert p["next"] is None and p["message"].startswith("Up to date")

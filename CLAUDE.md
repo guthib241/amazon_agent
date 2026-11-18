@@ -1,6 +1,6 @@
 # Context for Claude Code
 
-This project builds `amazon_agent`, a keyword research and listing optimisation agent for one Amazon product. The seller has Brand Registry and an active Professional seller account, and runs their own server.
+This project builds `amazon_agent`, a keyword research and listing optimisation agent for the seller's Amazon products (one product card per product). The seller has Brand Registry and an active Professional seller account, and runs the agent on their own PC.
 
 ## Read first
 
@@ -30,3 +30,4 @@ This project builds `amazon_agent`, a keyword research and listing optimisation 
 - Titles are brand-first: keyword space = store title limit − brand length − 1. Never put the brand (or any brand) in backend search terms.
 - No ads features for now; keyword data comes from Amazon's Product Opportunity Explorer and Brand Analytics downloads, not Helium 10.
 - Log every listing version with date and the metrics that followed, so the launch becomes its own case study.
+- Runs on the seller's PC and must resume after restarts: small steps, a progress ledger (local SQLite), atomic file writes (temp file + rename), steps safe to repeat, Amazon writes recorded before sending and checked after a restart (never sent twice), scheduled jobs catch up on next start. See `docs/plan.md` → "Running on the seller's PC".

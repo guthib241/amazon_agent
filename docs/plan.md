@@ -49,6 +49,33 @@
 | 4. Write with approval | Listings Items API (publish after approval), Solicitations API (Amazon's standard review request) | Yes, approved writes only |
 | 5. Tuning loop | One change at a time; Manage Your Experiments when eligible (seller runs it); later more queries, products or stores; ads when wanted | Yes |
 
+## Running on the seller's PC (resume after restart)
+
+Requirement: the agent runs on the seller's own PC and must pick up where it stopped after a restart, crash, sleep or power cut.
+
+- **Every job is broken into small steps.** Each step saves its result to a file before the next step starts.
+- **A progress ledger** (a small local database file) records each product's job, which steps are done, and which step is next. On start-up the agent reads the ledger and continues from the first unfinished step; finished steps are never redone.
+- **Safe saving:** results are written to a temporary file first and then swapped in, so a power cut can never leave a half-written file.
+- **Every step is safe to repeat:** running it again gives the same result and causes no damage.
+- **Anything that touches Amazon** (only in later phases, and only after approval) is recorded *before* it is sent. After a restart the agent first checks with Amazon whether it already went through, and never sends it twice.
+- **Waiting is a saved state:** "waiting for your approval" and "waiting for keyword files" are stored in the ledger, so a restart doesn't lose them.
+- **Scheduled jobs catch up:** if the PC was off when the weekly scorecard was due, it runs at the next start-up.
+- **Auto-start** with the operating system's built-in scheduler (Windows Task Scheduler, Linux systemd, macOS launchd).
+- **Retries** for network errors and API rate limits: wait and try again, never get around the limits.
+- **Log file** of everything the agent did, with timestamps, plus the kill switch.
+
+Unattended running needs the AI step to run without a person. With option A (AI writing inside Claude Code), the agent does all the exact steps by itself and saves "waiting for drafting" until the seller opens Claude Code. With option B (an AI model API key), the whole loop can run overnight.
+
+## Keys the agent needs (all stored only in `.env` on the PC)
+
+| When | Key | Where it comes from |
+|---|---|---|
+| Phase 1, option A | none | — |
+| Phase 1, option B | AI model API key (e.g. Anthropic API), pay per use, with a monthly spending limit set in the provider's console | the AI provider's developer console |
+| Phase 3+ | SP-API: LWA client ID, client secret, refresh token | Seller Central private developer registration (self-authorised app) |
+| Later, only if ads are turned on | Amazon Ads API credentials | Amazon Ads API registration (check eligibility first) |
+| Never | Seller Central password, keyword-tool logins | — |
+
 ## Folder layout per product
 
 ```

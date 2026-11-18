@@ -89,3 +89,63 @@ def test_backend_packing_rules():
     assert "best" not in words and "2" not in words                 # promo word, number not in card
     assert utf8_len(out) <= 249
     assert len(words) == len(set(words))
+
+
+def test_search_query_performance_file():
+    rows, _ = parse_file(SAMPLES / "sqp_week46.csv")
+    by = {r.norm: r for r in rows}
+    r = by["insulated water bottle"]
+    assert r.source == "sqp" and r.volume == 52000
+    assert r.extra["imp_total"] == 480000 and r.extra["imp_mine"] == 12000
+    assert r.extra["purch_mine"] == 60 and r.extra["clicks_mine"] == 700
+
+
+def test_sqp_volume_kept_apart_and_sales_count(tmp_path):
+    raw = tmp_path / "raw"
+    (raw / "poe").mkdir(parents=True)
+    (raw / "sqp").mkdir()
+    shutil.copy(SAMPLES / "poe_search_terms.csv", raw / "poe")
+    shutil.copy(SAMPLES / "sqp_week46.csv", raw / "sqp")
+    merged, _, _ = import_all(raw)
+    m = {k.norm: k for k in merged}
+    assert m["insulated water bottle"].volume == 1_250_400            # POE 360-day volume untouched
+    assert m["insulated water bottle"].extra["sqp_volume"] == 52000   # weekly SQP volume kept apart
+    kws = [{"norm": k.norm, "term": k.term, "sources": sorted(k.sources), "volume": k.volume, "sfr": k.sfr,
+            "extra": k.extra} for k in merged]
+    rel = {k["norm"]: {"label": "exact", "brand": ""} for k in kws}
+    scored = {k["norm"]: k for k in brain.score_keywords(CARD, kws, rel, [])}
+    hiking = scored["water bottle for hiking"]
+    assert any("sales" in s for s in hiking["signals"])
+    leak = scored["leak proof water bottle"]              # no sales, no impressions yet = more room
+    assert leak["opportunity"] > hiking["opportunity"]
+
+
+def test_unknown_column_names_are_guessed(tmp_path):
+    p = tmp_path / "odd.csv"
+    p.write_text("Rank,Phrase,Est. traffic\n1,insulated water bottle,900\n2,steel flask,400\n3,gym bottle,300\n",
+                 encoding="utf-8")
+    rows, _ = parse_file(p)
+    assert [r.norm for r in rows] == ["insulated water bottle", "steel flask", "gym bottle"]
+
+
+def test_coverage_counts_queries_with_all_words():
+    scored = [
+        {"term": "insulated water bottle", "eligible": True, "label": "exact", "volume_score": 1.0},
+        {"term": "hiking flask", "eligible": True, "label": "close", "volume_score": 0.5},
+        {"term": "glass bottle", "eligible": False, "label": "wrong_attribute", "volume_score": 0.9},
+    ]
+    cov = brain.coverage("Trailo Insulated Water Bottle", scored, "en")
+    assert cov["covered"] == 1 and cov["total"] == 2
+    assert cov["top_missing"][0]["term"] == "hiking flask"
+    assert brain.coverage("Trailo Insulated Water Bottle", scored, "en", backend="hiking flask")["pct"] == 100.0
+
+
+def test_backend_prefers_words_that_complete_big_searches():
+    scored = [
+        {"term": "thermos flask", "eligible": True, "label": "exact", "volume_score": 0.2},
+        {"term": "camping hydration", "eligible": True, "label": "exact", "volume_score": 1.0},
+        {"term": "camping mug", "eligible": True, "label": "loose", "volume_score": 1.0},
+    ]
+    out = brain.pack_backend(scored=scored, shown_text="Trailo Bottle", card=CARD, brands=[], limit_bytes=18)
+    assert out.split() == ["camping", "hydration"]       # the big search, complete, within 18 bytes
+    assert "mug" not in out                               # loose fit never goes in the backend

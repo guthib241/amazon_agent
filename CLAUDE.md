@@ -43,9 +43,15 @@ This project builds `amazon_agent`, a keyword research and listing optimisation 
 - Auto-approve picks a draft only if it has zero rule errors and the final review found no unsupported statements or keyword stuffing; otherwise it waits.
 - Never extend auto mode to anything that changes the seller's Amazon account (listings, prices, messages). Those always need a person's click, even in phase 4.
 
+## Amazon connection (SP-API, read-only)
+
+- `spapi.py` only reads (marketplaces, Search Query Performance). Never add a write call without the outbox flow and a person's approval.
+- Its hosts (`spapi.sandbox_hosts`) are opened in the sandbox only when keys are saved, and only for the seller's region. Never allow Amazon store websites.
+- Keys live in the OS key store (`keystore.get_secret`), never in files, logs or API responses.
+
 ## Code map
 
-`amazon_agent/cli.py` commands, `ui/server.py` + `ui/static/` control panel, `activity.py` live feed, `sandbox.py`, `keystore.py`, `pipeline.py` steps + resume, `ledger.py` SQLite state and spending, `llm/` client and prices, `ai_tasks.py` prompts and schemas, `stores.py` per-store limits, `product/` card + intake, `keywords/` importers and brain, `listing/` rules, writer, export, approval. Tests use `tests/fakes.py` (no network). Run `python -m pytest`.
+`amazon_agent/cli.py` commands, `ui/server.py` + `ui/static/` control panel, `activity.py` live feed, `sandbox.py`, `keystore.py`, `spapi.py`, `inbox.py` (Downloads watcher), `listing/autofix.py` (free fixes), `pipeline.py` steps + resume, `ledger.py` SQLite state and spending, `llm/` client and prices, `ai_tasks.py` prompts and schemas, `stores.py` per-store limits, `product/` card + intake, `keywords/` importers and brain, `listing/` rules, writer, export, approval. Tests use `tests/fakes.py` (no network). Run `python -m pytest`.
 
 ## Tech defaults
 

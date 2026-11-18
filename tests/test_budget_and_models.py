@@ -164,3 +164,44 @@ def test_stale_reservation_counts_after_crash(settings, ledger):
     assert ledger.stale_reservations_to_unknown() == 1
     assert ledger.committed_total() == 0.5
     assert cid
+
+
+def test_half_price_batch_mode_and_resume(tmp_path):
+    from amazon_agent.ledger import Ledger
+    from amazon_agent.llm.pricing import actual_cost
+
+    s = load_settings(root=tmp_path, env_file=tmp_path / "x.env", data_dir=tmp_path / "d", batch_mode="always",
+                      batch_max_wait_min=0)
+    s.ensure_dirs()
+    led = Ledger(s.ledger_path)
+    fake = FakeTransport()
+    fake.batch_polls = 3
+    llm = LLM(s, led, transport=fake, sleep=lambda x: None)
+    llm.use_batch = True
+    # first run: still processing when the wait ends -> try later, request id kept
+    with pytest.raises(LLMTemporaryError, match="still being processed"):
+        llm.json(tier="main", purpose="doctor_ping", system="Reply with the word ok.", user="u", schema=SCHEMA,
+                 max_tokens=100)
+    assert len(fake.batches) == 1 and fake.calls == []
+    assert led.stale_reservations_to_unknown() == 1          # e.g. the PC restarted while waiting
+    # next run (new client): collects the same answer, sends nothing new, charges half price
+    s2 = load_settings(root=tmp_path, env_file=tmp_path / "x.env", data_dir=tmp_path / "d", batch_mode="always",
+                       batch_max_wait_min=5)
+    llm2 = LLM(s2, led, transport=fake, sleep=lambda x: None)
+    llm2.use_batch = True
+    assert llm2.json(tier="main", purpose="doctor_ping", system="Reply with the word ok.", user="u", schema=SCHEMA,
+                     max_tokens=100) == {"answer": "ok"}
+    assert len(fake.batches) == 1
+    full = actual_cost("claude-sonnet-5-5", {"input_tokens": 1000, "output_tokens": 400})
+    assert led.committed_total() == pytest.approx(full / 2)
+    assert not list((s.cache_dir / "llm" / "pending").glob("*.json"))
+
+
+def test_batch_falls_back_when_not_accepted(settings, ledger):
+    fake = FakeTransport()
+    fake.submit_batch = lambda request, cid: (_ for _ in ()).throw(
+        __import__("amazon_agent.llm.client", fromlist=["x"])._TransportStatusError("bad_request", "nope"))
+    llm = LLM(settings, ledger, transport=fake, sleep=lambda x: None)
+    llm.use_batch = True
+    assert llm.json(tier="fast", purpose="doctor_ping", system="s", user="u", schema=SCHEMA, max_tokens=100)
+    assert len(fake.calls) == 1   # sent normally

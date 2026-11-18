@@ -126,6 +126,28 @@
     if (first) first.focus();
     return close;
   }
+  function copyBtn(text, label = "Copy") {
+    return h("button", { class: "btn small ghost", type: "button", onclick: async e => {
+      e.stopPropagation();
+      try { await navigator.clipboard.writeText(typeof text === "function" ? text() : text); toast("Copied"); }
+      catch { toast("Couldn't copy. Select the text and press Ctrl+C.", true); }
+    } }, icon("copy"), label);
+  }
+  const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+  function notify(title, body) {
+    if (localStorage.getItem("alerts") !== "1" || !("Notification" in window) || Notification.permission !== "granted") return;
+    if (document.visibilityState === "visible" && document.hasFocus()) return;
+    try { new Notification(title, { body, tag: title }); } catch { /* ignore */ }
+  }
+  function alertOnChange(prev, st) {
+    if (!prev) return;
+    if (prev.run.live && !st.run.live) notify("amazon_agent: run finished", "Open the app to see what's next.");
+    const before = Object.fromEntries(prev.products.map(p => [p.slug, p.next && p.next.text]));
+    for (const p of st.products) {
+      if (p.next && p.next.action !== "run" && before[p.slug] !== p.next.text) notify(`${p.product_name}: ${p.next.text}`, p.message || "");
+    }
+    if (st.last_error && (!prev.last_error || prev.last_error.id !== st.last_error.id)) notify("amazon_agent needs attention", st.last_error.text);
+  }
   async function busy(btn, label, fn) {
     const old = btn.textContent;
     btn.disabled = true; btn.textContent = label;
@@ -155,6 +177,7 @@
   }
   function onState(st) {
     const first = !S.state;
+    alertOnChange(S.state, st);
     S.state = st;
     S.connected = true;
     if (first) { route(); return; }
@@ -202,7 +225,10 @@
       return;
     }
     const last = run.last_run;
+    const est = st.estimate && st.estimate.usd !== null && st.estimate.usd !== undefined ? st.estimate : null;
     box.replaceChildren(
+      est && est.calls ? h("span", { class: "faint small", title: est.based_on_history ? "Based on what your runs have cost so far" : "Typical cost; gets more exact after a few runs" },
+        `Next run about ${money(est.usd)}`) : null,
       h("span", { class: "chip" }, last && last.finished_at ? `Last run ${shortTime(last.finished_at)}` : "Ready"),
       h("button", { class: "btn primary", disabled: st.products.length ? null : true,
         onclick: e => busy(e.target, "Starting…", startRun) }, icon("play"), "Run now"));
@@ -447,6 +473,16 @@
     const items = [];
     if (!st.key.set) items.push(h("li", {}, h("div", { class: "what" }, h("b", { text: "Add your API key" }),
       h("span", { class: "muted small", text: "Needed for sorting keywords and writing drafts" })), h("a", { class: "btn small", href: "#/settings" }, "Settings")));
+    for (const it of st.inbox || []) {
+      const sel = h("select", { style: "width:auto;max-width:220px" }, h("option", { value: "", text: "Choose a product" }),
+        st.products.map(p => h("option", { value: p.slug, text: p.product_name || p.slug })));
+      items.push(h("li", {}, h("div", { class: "what" }, h("b", { text: `New file: ${it.name}` }),
+        h("span", { class: "muted small", text: `${it.kind_name}, ${it.rows} keywords, found in your Downloads folder` })),
+        h("div", { class: "actions", style: "margin:0;flex-wrap:nowrap" }, sel,
+          h("button", { class: "btn small", onclick: async e => { if (!sel.value) { toast("Choose a product first", true); return; }
+            await busy(e.target, "Adding…", async () => { try { await post("/api/inbox", { id: it.id, slug: sel.value }); toast("Added"); } catch (err) { toast(err.message, true); } }); } }, "Add"),
+          h("button", { class: "btn small ghost", onclick: async () => { await post("/api/inbox", { id: it.id, slug: null }); toast("Ignored"); } }, "Ignore"))));
+    }
     for (const p of st.products) {
       if (p.error || !p.next || p.next.action === "run") continue;
       items.push(h("li", {}, h("div", { class: "what" }, h("b", { text: p.next.text }), h("span", { class: "muted small", text: p.product_name })),
@@ -493,7 +529,9 @@
     const box = h("div");
     root.append(h("div", { class: "page-head" }, h("div", {}, h("h1", { text: "Products" }),
       h("p", { text: "One card per product. Each has its own keywords, drafts and history." })),
-      h("a", { class: "btn primary", href: "#/new" }, "New product")), box);
+      h("div", { class: "actions", style: "margin:0" },
+        h("a", { class: "btn", href: "/api/export/approved.csv", title: "One row per product, ready to copy into Amazon's upload template" }, "Download approved listings"),
+        h("a", { class: "btn primary", href: "#/new" }, "New product"))), box);
     const draw = () => {
       const ps = S.state.products;
       if (!ps.length) { box.replaceChildren(h("div", { class: "panel" }, h("p", { class: "empty", text: "No products yet." }))); return; }
@@ -636,8 +674,30 @@
           h("td", { style: "text-align:right" }, h("button", { class: "btn small ghost danger", onclick: () => modal("Remove this file?",
             h("p", { class: "muted", text: `${f.name} is removed from this product. Keywords from it drop out on the next run.` }),
             [{ text: "Cancel" }, { text: "Remove", cls: "primary", run: async close => { await post(`/api/products/${slug}/files/delete`, { path: f.path }); close(); toast("Removed"); reload(); } }]) }, "Remove"))))))) : null,
+      S.state.amazon.connected ? h("div", { class: "panel" }, h("h3", { text: "Get it from Amazon" }),
+        h("p", { class: "muted", text: d.card.asin ? "Fetch last week's Search Query Performance for your ASIN now (it also happens weekly by itself)." : "Add your ASIN on the Product card tab to fetch Search Query Performance from Amazon." }),
+        d.card.asin ? h("button", { class: "btn", onclick: e => busy(e.target, "Asking Amazon…", async () => {
+          try { const r = await post(`/api/products/${slug}/sqp/fetch`); toast(`Got ${r.rows} searches from Amazon`); reload(); } catch (err) { toast(err.message, true); } }) }, "Get Search Query Performance") : null) : null,
+      businessReportPanel(slug, reload),
       h("div", { class: "panel" }, h("h3", { text: "What to download" }),
         d.checklist ? h("div", { class: "checklist", text: d.checklist }) : h("p", { class: "muted", text: "Save your seed search terms on the Overview tab and run the agent. It then writes a step-by-step download list here." })));
+  }
+
+  function businessReportPanel(slug, reload) {
+    const day = h("input", { type: "date", value: localDay(), style: "width:170px" });
+    const file = h("input", { type: "file", accept: ".csv,.xlsx,.tsv,.txt", hidden: true });
+    file.addEventListener("change", async () => {
+      const f = file.files[0]; if (!f) return;
+      try {
+        const r = await api(`/api/products/${slug}/business_report?date=${day.value}&name=${encodeURIComponent(f.name)}`, { body: f, raw: true, method: "POST" });
+        toast(`Saved: ${r.values.sessions ?? "?"} sessions, ${r.values.units_ordered ?? "?"} units`); reload();
+      } catch (e) { toast(e.message, true); }
+      file.value = "";
+    });
+    return h("div", { class: "panel" }, h("h3", { text: "Add a Business Report" }),
+      h("p", { class: "muted", text: "Seller Central > Reports > Business Reports > Detail Page Sales and Traffic by Child Item. Download it as CSV; the agent copies your sessions, units and conversion into History." }),
+      h("div", { class: "actions" }, h("span", {}, "Report period ends on"), day,
+        h("button", { class: "btn", onclick: () => file.click() }, icon("upload"), "Choose the report"), file));
   }
 
   function tabKeywords(body, d) {
@@ -646,16 +706,22 @@
     body.append(h("div", { class: "panel" },
       h("div", { class: "panel-head" }, h("h3", { text: "Best keywords first" }), h("span", { class: "muted small", text: `${d.keywords.length} of ${d.keywords_total} shown` })),
       h("table", { class: "rows" },
-        h("thead", {}, h("tr", {}, ["Keyword", "Fit", "Search volume", "Search rank", "Score", "Used?"].map(t => h("th", { text: t })))),
+        h("thead", {}, h("tr", {}, ["Keyword", "Fit", "Search volume", "Search rank", "Score", "Used?", "Why"].map(t => h("th", { text: t })))),
         h("tbody", {}, d.keywords.map(k => { const [c, t] = fitTag(k.label); return h("tr", {},
           h("td", { text: k.term }), h("td", {}, h("span", { class: "tag " + c, text: t })),
-          h("td", { class: "num muted", text: k.volume ? k.volume.toLocaleString() : "" }),
+          h("td", { class: "num muted", text: k.volume ? k.volume.toLocaleString() : (k.sqp_volume ? `${k.sqp_volume.toLocaleString()}/wk` : "") }),
           h("td", { class: "num muted", text: k.sfr ? k.sfr.toLocaleString() : "" }),
           h("td", { class: "num", text: k.score ? k.score.toFixed(2) : "0" }),
-          h("td", {}, k.eligible ? h("span", { class: "tag clay", text: "Used" }) : h("span", { class: "faint small", text: k.why })));
+          h("td", {}, k.eligible ? h("span", { class: "tag clay", text: "Used" }) : h("span", { class: "faint small", text: k.why })),
+          h("td", { class: "muted small", text: (k.signals || []).join("; ") || (k.sqp_volume ? `${k.sqp_volume.toLocaleString()} searches a week` : "") }));
         })))));
   }
 
+  function coverMeter(cov) {
+    const i = h("i"); i.style.width = Math.min(100, cov.pct) + "%";
+    return h("div", { class: "fit" }, h("div", { class: "meter" }, i),
+      h("span", { class: "num", text: `${Math.round(cov.pct)}% (${cov.covered} of ${cov.total} searches)` }));
+  }
   function fitMeter(n, limit, unit) {
     const i = h("i"); i.style.width = Math.min(100, 100 * n / limit) + "%";
     return h("div", { class: "fit" }, h("div", { class: "meter" + (n > limit ? " err" : "") }, i), h("span", { class: "num", text: `${n}/${limit} ${unit}` }));
@@ -666,28 +732,86 @@
     const dr = d.drafts, rv = dr.review;
     const approved = d.versions.filter(v => v.draft_version === dr.version);
     body.append(h("div", { class: "page-head" }, h("div", {}, h("h2", { text: `Draft ${dr.version}` }),
-      h("p", { text: rv ? `The final review recommends draft ${rv.recommended}. ${rv.reason || ""}` : "Pick the draft you like. Drafts that break a rule can't be approved." })),
+      h("p", { text: (rv ? `The final review recommends draft ${rv.recommended}. ${rv.reason || ""}` : "Pick the draft you like. Drafts that break a rule can't be approved.")
+        + (dr.note ? ` Kept from the earlier drafts because your top keywords didn't change.` : "") })),
       approved.length ? h("span", { class: "tag ok", text: `You approved draft ${approved[approved.length - 1].variant}` }) : null));
     const enc = new TextEncoder();
     body.append(h("div", { class: "drafts" }, dr.variants.map(v => {
       const r = v.report, errs = r.errors, warns = r.warnings;
       const review = rv && (rv.variants || []).find(x => x.label === v.label);
-      return h("div", { class: "draft" + (rv && rv.recommended === v.label ? " pick" : "") },
+      const cov = v.coverage;
+      const card = h("div", { class: "draft" + (rv && rv.recommended === v.label ? " pick" : "") });
+      const lblRow = (text, copyText) => h("div", { class: "lbl-row" }, h("span", { class: "lbl", text }), copyText ? copyBtn(copyText) : null);
+      card.append(
         h("div", { class: "draft-head" }, h("span", { class: "serif", text: `Draft ${v.label}` }),
           errs.length ? h("span", { class: "tag err", text: `${plural(errs.length, "rule problem")}` }) : h("span", { class: "tag ok", text: "Passes every rule" })),
-        h("div", {}, h("div", { class: "lbl", text: "Title" }), h("div", { class: "title-text", text: v.title }), fitMeter(v.title.length, d.limits.title, "characters")),
-        v.item_highlights ? h("div", {}, h("div", { class: "lbl", text: "Item highlights" }), h("div", { class: "muted", text: v.item_highlights })) : null,
-        h("div", {}, h("div", { class: "lbl", text: "Bullet points" }), h("ul", {}, (v.bullets || []).map(b => h("li", { text: b })))),
-        h("details", {}, h("summary", { class: "lbl", text: "Description" }), h("p", { class: "muted", text: v.description || "" })),
-        h("div", {}, h("div", { class: "lbl", text: "Backend search terms" }), h("div", { class: "backend", text: v.backend || "(none)" }),
+        cov ? h("div", { title: cov.top_missing && cov.top_missing.length ? "Not covered yet: " + cov.top_missing.map(m => m.term).join(", ") : "" },
+          h("div", { class: "lbl", text: "Keyword demand covered" }), coverMeter(cov)) : null,
+        h("div", {}, lblRow("Title", v.title), h("div", { class: "title-text", text: v.title }), fitMeter(v.title.length, d.limits.title, "characters")),
+        v.item_highlights ? h("div", {}, lblRow("Item highlights", v.item_highlights), h("div", { class: "muted", text: v.item_highlights })) : null,
+        h("div", {}, lblRow("Bullet points", (v.bullets || []).join("\n")), h("ul", {}, (v.bullets || []).map(b => h("li", { text: b })))),
+        h("details", {}, h("summary", { class: "lbl", text: "Description" }), h("p", { class: "muted", text: v.description || "" }), v.description ? copyBtn(v.description) : null),
+        h("div", {}, lblRow("Backend search terms", v.backend || ""), h("div", { class: "backend", text: v.backend || "(none)" }),
           fitMeter(enc.encode(v.backend || "").length, d.limits.backend, "bytes")),
         (errs.length || warns.length) ? h("ul", { class: "issues" },
           errs.map(e => h("li", { class: "e", text: `${e.field}: ${e.message}` })), warns.map(w => h("li", { class: "w", text: `${w.field}: ${w.message}` }))) : null,
         review ? h("div", { class: "muted small" }, `Reviewer: readability ${review.readability_1_to_10}/10`,
           (review.unsupported_statements || []).map(s => h("div", { class: "small", style: "color:var(--warn)", text: `Not in your product card: ${s}` }))) : null,
-        h("button", { class: "btn " + (errs.length ? "" : "primary"), disabled: errs.length ? true : null,
-          onclick: () => approveModal(dr.version, v, slug, reload) }, `Approve draft ${v.label}`));
+        (v.fixed_by || []).length ? h("div", { class: "faint small", text: "Fixed by: " + [...new Set(v.fixed_by)].map(m => m === "code (no AI)" ? "free automatic fix" : m === "edited by you" ? "you" : modelLabel(m)).join(", ") }) : null,
+        h("div", { class: "actions" },
+          h("button", { class: "btn " + (errs.length ? "" : "primary"), disabled: errs.length ? true : null,
+            onclick: () => approveModal(dr.version, v, slug, reload) }, `Approve draft ${v.label}`),
+          h("button", { class: "btn ghost", onclick: () => card.replaceWith(draftEditor(dr.version, v, d, slug, reload)) }, "Edit")));
+      return card;
     })));
+  }
+
+  function draftEditor(version, v, d, slug, reload) {
+    const enc = new TextEncoder();
+    const title = h("input", { type: "text", value: v.title });
+    const hl = h("input", { type: "text", value: v.item_highlights || "" });
+    const bullets = [0, 1, 2, 3, 4].map(i => h("textarea", { rows: "2" }));
+    bullets.forEach((b, i) => { b.value = (v.bullets || [])[i] || ""; });
+    const desc = h("textarea", { rows: "4" }); desc.value = v.description || "";
+    const backend = h("textarea", { rows: "3" }); backend.value = v.backend || "";
+    const titleCount = h("span", { class: "faint small num" }), backendCount = h("span", { class: "faint small num" });
+    const result = h("div", { class: "small" });
+    const listing = () => ({ title: title.value, item_highlights: hl.value, bullets: bullets.map(b => b.value), description: desc.value, backend: backend.value });
+    const counts = () => {
+      titleCount.textContent = `${title.value.length}/${d.limits.title}`;
+      backendCount.textContent = `${enc.encode(backend.value).length}/${d.limits.backend} bytes`;
+    };
+    const show = r => {
+      const e = r.report.errors, w = r.report.warnings;
+      result.replaceChildren(
+        h("div", { class: e.length ? "" : "", style: `color:var(--${e.length ? "err" : "ok"})`, text: e.length ? `${plural(e.length, "rule problem")}` : "Passes every rule" }),
+        h("div", { class: "muted", text: `Covers ${r.coverage.pct}% of keyword demand` }),
+        h("ul", { class: "issues" }, e.map(x => h("li", { class: "e", text: `${x.field}: ${x.message}` })), w.map(x => h("li", { class: "w", text: `${x.field}: ${x.message}` }))));
+    };
+    const check = debounce(async () => {
+      try { show(await post(`/api/products/${slug}/drafts/check`, { listing: listing() })); } catch (e) { result.textContent = e.message; }
+    }, 450);
+    [title, hl, desc, backend, ...bullets].forEach(el => el.addEventListener("input", () => { counts(); check(); }));
+    counts(); check();
+    return h("div", { class: "draft pick" },
+      h("div", { class: "draft-head" }, h("span", { class: "serif", text: `Editing draft ${v.label}` })),
+      h("p", { class: "faint small", text: "Rules are checked as you type. Saving keeps the original and adds your version." }),
+      h("label", { class: "field" }, h("span", {}, "Title ", titleCount), title),
+      h("label", { class: "field" }, h("span", { text: "Item highlights" }), hl),
+      bullets.map((b, i) => h("label", { class: "field" }, h("span", { text: `Bullet ${i + 1}` }), b)),
+      h("label", { class: "field" }, h("span", { text: "Description" }), desc),
+      h("label", { class: "field" }, h("span", {}, "Backend search terms ", backendCount), backend,
+        h("button", { class: "btn small", type: "button", onclick: async () => {
+          const r = await post(`/api/products/${slug}/drafts/check`, { listing: listing(), refill_backend: true });
+          backend.value = r.backend; counts(); show(r);
+        } }, "Refill with the best unused keywords")),
+      result,
+      h("div", { class: "actions" },
+        h("button", { class: "btn primary", onclick: e => busy(e.target, "Saving…", async () => {
+          try { const r = await post(`/api/products/${slug}/drafts/save`, { version, base_label: v.label, listing: listing() });
+            toast(`Saved as draft ${r.label}`); reload(); } catch (err) { toast(err.message, true); }
+        }) }, "Save as my version"),
+        h("button", { class: "btn ghost", onclick: () => reload() }, "Cancel")));
   }
 
   function approveModal(version, v, slug, reload) {
@@ -745,9 +869,9 @@
     colour_or_variants: "Colours or variants", pack_count: "How many in a pack", whats_in_the_box: "What's in the box",
     who_it_is_for: "Who it's for", used_for: "What it's used for", used_where: "Where it's used", season_or_occasion: "Seasons or occasions",
     works_with: "Works with", do_not_say: "Never say", competitor_brands: "Competitor brands to keep out", not_a_brand: "Words that aren't brands",
-    seed_words: "Seed search terms", competitor_asins: "Competitor ASINs",
+    seed_words: "Seed search terms", competitor_asins: "Competitor ASINs", asin: "Your ASIN (once the listing exists)",
   };
-  const FORM_TEXT = ["what_it_is", "category", "material", "size_or_capacity", "pack_count"];
+  const FORM_TEXT = ["what_it_is", "category", "material", "size_or_capacity", "pack_count", "asin"];
   const FORM_LIST = ["key_features", "colour_or_variants", "whats_in_the_box", "who_it_is_for", "used_for", "used_where",
     "season_or_occasion", "works_with", "do_not_say", "competitor_brands"];
   function cardForm(card) {
@@ -951,6 +1075,47 @@
     };
   }
 
+  function amazonPanel() {
+    const az = S.state.amazon;
+    const box = h("div", { class: "panel" });
+    const draw = () => {
+      const a = S.state.amazon;
+      const id = h("input", { type: "text", placeholder: "amzn1.application-oa2-client…", autocomplete: "off" });
+      const secret = h("input", { type: "password", autocomplete: "off" });
+      const token = h("input", { type: "password", placeholder: "Atzr|…", autocomplete: "off" });
+      const region = h("select", {}, [["", "Choose"], ["na", "North America (US, CA, MX, BR)"], ["eu", "Europe, Middle East, India, Africa"], ["fe", "Far East (JP, AU, SG)"]]
+        .map(([v, t]) => h("option", { value: v, selected: a.region === v ? true : null, text: t })));
+      const market = h("input", { type: "text", value: a.marketplace_id || "", placeholder: "Use Test connection to see your store IDs" });
+      const out = h("div", { class: "small muted" });
+      box.replaceChildren(h("h2", { text: "Amazon connection (read-only)" }),
+        h("p", { class: "muted", text: "Optional. With your SP-API private-developer keys, the agent fetches Search Query Performance for your ASINs every week by itself. It only reads; it never changes anything on Amazon." }),
+        a.connected ? h("div", { class: "actions", style: "margin-bottom:12px" }, h("span", { class: "tag ok" }, icon("check"), "Connected"),
+          h("span", { class: "muted", text: `${a.client_id}, region ${a.region}${a.marketplace_id ? ", store " + a.marketplace_id : ", choose your store"}` })) : null,
+        h("div", { class: "grid2" },
+          h("label", { class: "field" }, h("span", { text: "LWA client ID" }), id),
+          h("label", { class: "field" }, h("span", { text: "LWA client secret" }), secret),
+          h("label", { class: "field" }, h("span", { text: "Refresh token" }), token),
+          h("label", { class: "field" }, h("span", { text: "Region" }), region),
+          h("label", { class: "field" }, h("span", { text: "Store (marketplace ID)" }), market)),
+        h("div", { class: "actions" },
+          h("button", { class: "btn primary", onclick: e => busy(e.target, "Saving…", async () => {
+            try { await post("/api/amazon/keys", { client_id: id.value, client_secret: secret.value, refresh_token: token.value, region: region.value, marketplace_id: market.value });
+              toast("Amazon keys saved in the secure store"); } catch (err) { toast(err.message, true); } }) }, a.connected ? "Replace keys" : "Save keys"),
+          a.connected ? h("button", { class: "btn", onclick: e => busy(e.target, "Testing…", async () => {
+            try { const r = await post("/api/amazon/test");
+              out.replaceChildren(h("div", { text: "Your stores:" }), ...r.marketplaces.map(m => h("div", {},
+                h("button", { class: "btn small ghost", onclick: async () => { await post("/api/settings", { spapi_marketplace_id: m.id }); toast(`Store set to ${m.domain || m.name}`); } }, "Use"),
+                ` ${m.domain || m.name} (${m.id})${m.active ? "" : ", not active"}`)));
+            } catch (err) { toast(err.message, true); } }) }, "Test connection") : null,
+          a.connected ? h("button", { class: "btn ghost danger", onclick: async () => { await post("/api/amazon/remove"); toast("Amazon keys removed"); } }, "Remove") : null),
+        out,
+        h("p", { class: "faint small", style: "margin-top:10px", text: "Needs the Brand Analytics role on your SP-API app. Ask Seller Support in writing first (see concern C15 in docs)." }));
+    };
+    draw();
+    box.dataset.sig = JSON.stringify(az);
+    return box;
+  }
+
   // ---------------- settings
   function pageSettings(root) {
     crumb({ text: "Settings" });
@@ -1010,6 +1175,19 @@
     AUTO_KEYS.forEach(k => { autoBoxes[k] = h("input", { type: "checkbox", checked: cfg[k] ? true : null, onchange: syncMaster }); });
     master.addEventListener("change", () => { AUTO_KEYS.forEach(k => { autoBoxes[k].checked = master.checked; }); syncMaster(); });
     syncMaster();
+    const batchSel = h("select", {}, [["off", "Off"], ["overnight", "Overnight runs only"], ["always", "Always"]].map(([v, t]) =>
+      h("option", { value: v, selected: cfg.batch_mode === v ? true : null, text: t })));
+    const watchBox = h("input", { type: "checkbox", checked: cfg.watch_downloads ? true : null });
+    const watchFolder = h("input", { type: "text", value: cfg.watch_folder || "", placeholder: cfg.watch_dir });
+    const alertsBox = h("input", { type: "checkbox", checked: localStorage.getItem("alerts") === "1" ? true : null });
+    alertsBox.addEventListener("change", async () => {
+      if (alertsBox.checked) {
+        if (!("Notification" in window)) { toast("This browser can't show alerts", true); alertsBox.checked = false; return; }
+        const perm = await Notification.requestPermission();
+        if (perm !== "granted") { toast("The browser blocked alerts. Allow them in the address bar.", true); alertsBox.checked = false; return; }
+        localStorage.setItem("alerts", "1"); toast("Alerts on");
+      } else { localStorage.removeItem("alerts"); toast("Alerts off"); }
+    });
     const schedText = h("span", { class: "muted" });
     const schedTime = h("input", { type: "time", value: "02:30", style: "width:130px" });
     const sandboxW = st.sandbox.worker;
@@ -1027,6 +1205,19 @@
           Object.fromEntries(AUTO_KEYS.map(k => [k, autoBoxes[k].checked])), "Automation saved") }, "Save automation"),
           h("a", { href: "#/agent", class: "small" }, "See what the agent does by itself")),
         h("p", { class: "faint small", style: "margin-top:12px", text: "Always waits for you: downloading files from Seller Central, naming proof for claims, and anything that changes your Amazon listing." })),
+      h("div", { class: "panel" }, h("h2", { text: "Save money and time" }),
+        h("label", { class: "field" }, h("span", { text: "Half-price mode" }), batchSel,
+          h("small", { text: "Anthropic charges half for requests that may wait. Answers can take minutes to hours, so 'Overnight runs only' is the usual choice." })),
+        h("label", { class: "check" }, watchBox, h("span", {}, h("b", { text: "Pick up my Seller Central downloads" }),
+          h("span", { class: "muted small", text: "Looks in the folder below for new keyword reports and adds them to the right product. Files it can't place wait on the Home page." }))),
+        h("label", { class: "field" }, h("span", { text: "Folder to watch" }), watchFolder, h("small", { text: `Leave empty for your Downloads folder (${cfg.watch_dir}).` })),
+        h("div", { class: "actions" },
+          h("button", { class: "btn primary", onclick: e => saveSettings(e.target, { batch_mode: batchSel.value, watch_downloads: watchBox.checked, watch_folder: watchFolder.value }) }, "Save"),
+          h("button", { class: "btn", onclick: e => busy(e.target, "Looking…", async () => {
+            try { const r = await post("/api/inbox/scan"); toast(`Checked ${r.folder}: ${r.added} added, ${r.inbox} waiting for you`); } catch (err) { toast(err.message, true); } }) }, "Check the folder now")),
+        h("label", { class: "check", style: "margin-top:16px" }, alertsBox, h("span", {}, h("b", { text: "Desktop alerts" }),
+          h("span", { class: "muted small", text: "A pop-up when a run finishes or something needs you, while this page is open in your browser." })))),
+      amazonPanel(),
       h("div", { class: "panel" }, h("h2", { text: "AI models" }),
         h("p", { class: "muted", text: "Only Haiku, Sonnet and Opus can be chosen. Fable models are blocked." }),
         h("div", { class: "grid2" },

@@ -30,6 +30,11 @@ LONG_PROMPT_PRICES: dict[str, tuple[int, Price]] = {
 }
 
 
+# Message Batches API: "All usage is charged at 50% of the standard API prices" (checked 19 Nov 2026,
+# platform.claude.com/docs/en/build-with-claude/batch-processing). Stacks with prompt caching.
+BATCH_DISCOUNT = 0.5
+
+
 class UnknownModelPrice(Exception):
     pass
 

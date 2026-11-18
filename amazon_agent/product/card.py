@@ -12,8 +12,9 @@ from ..stores import UnknownStore, find_store
 
 TEXT_FIELDS = [
     "brand", "product_name", "store", "language", "what_it_is", "category",
-    "material", "size_or_capacity", "pack_count",
+    "material", "size_or_capacity", "pack_count", "asin",
 ]
+NOT_FACTS = {"asin"}   # identifiers: never written into a listing
 LIST_FIELDS = [
     "key_features", "colour_or_variants", "whats_in_the_box", "who_it_is_for", "used_for", "used_where",
     "season_or_occasion", "works_with", "do_not_say", "seed_words", "competitor_asins", "competitor_brands",
@@ -23,6 +24,7 @@ REQUIRED = ["brand", "product_name", "store", "language", "what_it_is", "key_fea
 
 FIELD_HELP = {
     "brand": "Brand name exactly as registered in Brand Registry (goes first in every title)",
+    "asin": "Your product's ASIN, once the listing exists (for Search Query Performance and Business Reports)",
     "product_name": "Your own short name for this product",
     "store": "Amazon store you will sell in (e.g. amazon.de)",
     "language": "Listing language for that store (e.g. de)",
@@ -78,6 +80,7 @@ def normalise(card: dict) -> dict:
         except UnknownStore:
             pass
     out["language"] = out["language"].lower()
+    out["asin"] = out["asin"].upper()
     return out
 
 
@@ -91,6 +94,8 @@ def missing_fields(card: dict) -> list[str]:
                 missing.append(f"language (must be one of {', '.join(store.languages)} for {store.domain})")
         except UnknownStore:
             missing.append("store (unknown Amazon store)")
+    if c["asin"] and not re.fullmatch(r"B0[0-9A-Z]{8}|\d{9}[\dX]", c["asin"]):
+        missing.append("asin (should look like B0XXXXXXXX)")
     unproven = [x["claim"] for x in c["claims_with_proof"] if not x["proof"]]
     if unproven:
         missing.append("proof for claims: " + "; ".join(unproven))
@@ -114,7 +119,8 @@ def facts_text(card: dict) -> str:
     c = normalise(card)
     parts: list[str] = []
     for f in TEXT_FIELDS:
-        parts.append(c[f])
+        if f not in NOT_FACTS:
+            parts.append(c[f])
     for f in LIST_FIELDS:
         if f in ("do_not_say", "seed_words", "competitor_asins", "competitor_brands", "not_a_brand"):
             continue

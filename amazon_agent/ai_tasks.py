@@ -21,6 +21,12 @@ def _input_block(data) -> str:
     return "<input_json>\n" + json.dumps(data, ensure_ascii=False, indent=1) + "\n</input_json>"
 
 
+def _facts_block(facts: dict) -> str:
+    """Product facts go at the end of the system prompt. The system prompt is the same for every keyword
+    batch and every repair of one product, so Anthropic's prompt cache can reuse it (cheaper input)."""
+    return "\n\nPRODUCT_FACTS (the only facts you may use):\n" + json.dumps(facts, ensure_ascii=False, indent=1)
+
+
 # ---------------------------------------------------------------- product card from notes
 CARD_SCHEMA = obj({
     "what_it_is": STR, "category": STR, "key_features": arr(STR), "material": STR, "size_or_capacity": STR,
@@ -87,8 +93,8 @@ def judge_relevance(llm: LLM, facts: dict, items: list[dict], language: str, pro
         "Also: if the term contains a brand or trademark name (a company or product brand, but not the seller's own "
         "brand), put that brand name in 'brand'; otherwise put an empty string.\n"
         f"Terms are in {_lang(language)}. Judge only from the product facts given. Return every id exactly once."
-    )
-    user = "Product facts and search terms:\n" + _input_block({"facts": facts, "terms": items})
+    ) + _facts_block(facts)
+    user = "Search terms:\n" + _input_block({"terms": items})
     data = llm.json(tier="fast", purpose="judge_relevance", system=system, user=user, schema=RELEVANCE_SCHEMA,
                     max_tokens=12000, effort="low", product=product, step="relevance")
     return data["items"]
@@ -108,8 +114,8 @@ def cluster_intents(llm: LLM, facts: dict, items: list[dict], language: str, pro
         "(season, event, gift), used_with (companion products), feature, material, size_or_quantity, style_or_colour, other.\n"
         "Rules: 4 to 12 groups; every id in exactly one group; group names short, in "
         f"{_lang(language)}; order groups from most to least important for this product."
-    )
-    user = "Product facts and search terms:\n" + _input_block({"facts": facts, "terms": items})
+    ) + _facts_block(facts)
+    user = "Search terms:\n" + _input_block({"terms": items})
     data = llm.json(tier="fast", purpose="cluster_intents", system=system, user=user, schema=CLUSTER_SCHEMA,
                     max_tokens=12000, effort="medium", product=product, step="cluster")
     return data["groups"]
@@ -162,8 +168,8 @@ def write_listings(llm: LLM, *, facts: dict, brand: str, store: StoreRules, lang
         "B = the most natural, readable title that still leads with the top product-type keyword;\n"
         "C = title led by the target phrases.\n"
         "keywords_used: the plan keywords you used. notes: one line on the variant's strategy."
-    )
-    user = "PRODUCT_FACTS and KEYWORD PLAN:\n" + _input_block({"PRODUCT_FACTS": facts, "KEYWORD_PLAN": plan})
+    ) + _facts_block(facts)
+    user = "KEYWORD PLAN:\n" + _input_block({"KEYWORD_PLAN": plan})
     data = llm.json(tier="main", purpose="write_listings", system=system, user=user, schema=WRITE_SCHEMA,
                     max_tokens=16000, effort="medium", product=product, step="write")
     return data["variants"]
@@ -174,9 +180,8 @@ def repair_listing(llm: LLM, *, facts: dict, brand: str, store: StoreRules, lang
     system = writer_rules(brand, store, language) + (
         "\n\nYou are fixing one draft that failed the rule checker. Fix every listed problem. Change as little else "
         "as possible and keep every rule. Keep the same label."
-    )
-    user = "PRODUCT_FACTS, DRAFT and PROBLEMS:\n" + _input_block(
-        {"PRODUCT_FACTS": facts, "DRAFT": variant, "PROBLEMS": problems})
+    ) + _facts_block(facts)
+    user = "DRAFT and PROBLEMS:\n" + _input_block({"DRAFT": variant, "PROBLEMS": problems})
     return llm.json(tier=tier, purpose=f"repair_listing_{tier}", system=system, user=user, schema=VARIANT_SCHEMA,
                     max_tokens=12000, effort="high" if tier == "strong" else "medium", product=product, step="write")
 
@@ -206,7 +211,7 @@ def review_listings(llm: LLM, *, facts: dict, store: StoreRules, language: str, 
         "- issues: anything misleading, confusing, or likely to break Amazon listing rules.\n"
         "Then recommend the variant best for shoppers and search, or 'none' if all have serious problems. "
         "Do not rewrite the drafts."
-    )
-    user = "PRODUCT_FACTS and VARIANTS:\n" + _input_block({"PRODUCT_FACTS": facts, "VARIANTS": variants})
+    ) + _facts_block(facts)
+    user = "VARIANTS:\n" + _input_block({"VARIANTS": variants})
     return llm.json(tier="strong", purpose="review_listings", system=system, user=user, schema=REVIEW_SCHEMA,
                     max_tokens=12000, effort="high", product=product, step="review")

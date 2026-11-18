@@ -52,6 +52,17 @@ Everything also works from the command line: `agent.bat new | run | status | app
 - Auto mode never touches your Amazon account: downloading files, naming proof for claims and putting a listing on Amazon always stay with you.
 - Errors show as a banner with the fix, for example "Couldn't connect to the AI service" or "The AI service refused the API key".
 
+### Smarter keywords (version 0.4)
+
+- **Opportunity:** besides search volume, the agent reads how much of the clicks the top 3 products take (less = easier to win), whether searches are growing, and, from Search Query Performance, your own impressions, clicks and sales per search. These numbers stay on your PC.
+- **Coverage:** every draft shows how much of the relevant search demand it covers (a search counts when all its words are in the title, highlights, bullets or backend).
+- **Backend terms** are packed with the words that complete the most search demand per byte.
+- **Long-tail targets** for Amazon's Choice favour searches with real demand that aren't owned by a few products, and searches that already bring you sales.
+- **Free fixes first:** code fixes simple rule problems (too long, banned characters, "best") before any paid AI repair. Unchanged top keywords reuse the last drafts and review (no AI cost). Keyword batches run 4 at a time.
+- **Half-price mode** (Settings): overnight requests use Anthropic's batch service at half price; progress is saved, so a restart collects the same answer without paying twice.
+- **Less manual work:** draft editor with live rule checks, copy buttons per field, Downloads-folder watcher with an inbox, Search Query Performance and Business Report import, "Download approved listings" spreadsheet, desktop alerts, cost preview before each run.
+- **Amazon connection (read-only, optional):** with your SP-API keys, the agent fetches Search Query Performance for your ASINs every week. It never changes anything on Amazon. Built and tested against a simulated Amazon; not yet tried with real Amazon keys.
+
 ### Sandbox and privacy
 
 - The work runs in a **separate sandboxed process**. Its internet access is limited to api.anthropic.com, it can only write inside the `data` folder, and it can't start other programs. These limits switch on at start and can't be switched off from inside the process.
@@ -108,6 +119,7 @@ amazon_agent/
 
 - [x] Research 1-5, policies index, compliance rules
 - [x] Version 0.1 of the agent (phase 1, offline brain): intake, seed terms, importers, relevance, scoring, intent groups, brand-first writer with 3 variants, rule checker with repair ladder, Opus review, approval, version and metrics logs, cross-product check, resume after restart, $100 hard cap, Windows scheduled task
+- [x] Version 0.4: smarter scoring (opportunity, coverage, SQP), free fixes, half-price mode, parallel checks, draft reuse, editor, Downloads watcher, Business Reports, export, alerts, read-only SP-API foundation
 - [x] Version 0.3: automation switches (auto mode) and the Agent page (jobs, models, costs)
 - [x] Control panel (version 0.2): live activity, progress and spending bars, first-start key setup in Windows Credential Manager, settings, drafts and approval, sandboxed worker
 - [ ] Gap: Reddit is blocked in the research environment; non-English firsthand posts with numbers are scarce

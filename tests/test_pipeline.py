@@ -38,8 +38,10 @@ def test_full_run_reaches_approval(settings, ledger):
     data = read_json(pdir / "drafts" / version / "variants.json")
     by = {v["label"]: v for v in data["variants"]}
     assert all(v["status"] == "ok" for v in by.values()), [v["report"]["errors"] for v in by.values()]
-    # Variant C broke two rules and was repaired by the main model
-    assert by["C"]["repairs"] and by["C"]["repairs"][0]["model"] == "claude-sonnet-5-5"
+    # Variant C broke two rules (word 'best', too long); the free code fixer repaired it without any AI call
+    assert by["C"]["repairs"][0]["model"] == "code (no AI)"
+    assert fake.count("repair_listing") == 0
+    assert by["C"]["coverage"]["pct"] > 0
     for v in by.values():
         assert v["title"].startswith("Trailo ")
         assert len(v["title"]) <= 75
@@ -204,3 +206,51 @@ def test_intake_with_notes(settings, ledger):
     assert card["store"] == "amazon.de" and card["language"] == "de"
     assert card["claims_with_proof"] == [{"claim": "BPA free", "proof": "lab report 2026-03"}]
     assert card["size_or_capacity"] == "750 ml"
+
+
+def test_problems_code_cant_fix_go_up_the_ai_ladder(settings, ledger):
+    """An invented number can't be fixed safely by code: Sonnet tries twice, then Opus, then a person."""
+    make_product(settings)
+    fake = FakeTransport()
+    orig = fake._write_listings
+
+    def write(data, req):
+        out = orig(data, req)
+        out["variants"][0]["bullets"][0] = "Holds 1 litre and keeps drinks cold for 24 hours"
+        return out
+
+    fake._write_listings = write
+    orig_fix = fake._repair_listing
+    fake._repair_listing = lambda data, req: {**orig_fix(data, req), "bullets": data["DRAFT"]["bullets"]}
+    run_all(settings, ledger, LLM(settings, ledger, transport=fake))
+    data = read_json(settings.products_dir / "steel-bottle-750" / "drafts" / "v001" / "variants.json")
+    a = data["variants"][0]
+    assert [r["model"] for r in a["repairs"]] == ["claude-sonnet-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
+    assert a["status"] == "needs_human"
+    assert any(e["code"] == "number_not_in_card" for e in a["report"]["errors"])
+
+
+def test_unchanged_top_keywords_reuse_drafts_for_free(settings, ledger):
+    pdir = make_product(settings)
+    fake = FakeTransport()
+    llm = LLM(settings, ledger, transport=fake)
+    run_all(settings, ledger, llm)
+    writes, reviews = fake.count("write_listings"), fake.count("review_listings")
+    # a new file with only low-value extra keywords: top keywords stay the same
+    (pdir / "raw" / "other" / "extra.txt").write_text("plastic water bottle lid\n", encoding="utf-8")
+    run_all(settings, ledger, llm)
+    assert latest_version(pdir) == "v002"
+    assert fake.count("write_listings") == writes and fake.count("review_listings") == reviews
+    data = read_json(pdir / "drafts" / "v002" / "variants.json")
+    assert data["note"] == "refreshed from v001"
+
+
+def test_cost_estimate(settings, ledger):
+    from amazon_agent.pipeline import estimate_run_cost
+
+    make_product(settings)
+    est = estimate_run_cost(settings, ledger)
+    assert 0.05 < est["usd"] < 1.0 and est["calls"] >= 4 and not est["based_on_history"]
+    run_all(settings, ledger, LLM(settings, ledger, transport=FakeTransport()))
+    est2 = estimate_run_cost(settings, ledger)
+    assert est2["usd"] == 0 and est2["based_on_history"]

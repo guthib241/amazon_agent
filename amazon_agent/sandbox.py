@@ -15,6 +15,7 @@ library from sending data somewhere else. For full operating-system isolation, r
 
 from __future__ import annotations
 
+import fnmatch
 import ipaddress
 import os
 import socket
@@ -25,7 +26,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 AI_HOSTS = {"api.anthropic.com"}
-# Phase 3 will add the SP-API and Login with Amazon hosts here, e.g. sellingpartnerapi-eu.amazon.com, api.amazon.com.
+# Amazon SP-API hosts (read-only) are added only when the seller has connected Amazon: see spapi.sandbox_hosts().
 
 _state = {"installed": False, "network": False, "files": False, "programs": False,
           "hosts": set(), "roots": [], "blocked": []}
@@ -72,7 +73,9 @@ def _host_allowed(host) -> bool:
     if _is_loopback(host):
         return True
     h = (host.decode() if isinstance(host, bytes) else str(host)).lower().rstrip(".")
-    return h in _state["hosts"] or h in _allowed_ips
+    if h in _state["hosts"] or h in _allowed_ips:
+        return True
+    return any("*" in pat and fnmatch.fnmatchcase(h, pat) for pat in _state["hosts"])
 
 
 def _path_allowed(path) -> bool:
@@ -150,9 +153,10 @@ def _getaddrinfo(host, *args, **kwargs):
 
 def install(*, data_dir: Path, network: bool = True, files: bool = True, programs: bool = True,
             extra_hosts: set[str] | None = None) -> dict:
-    """Switch the guard rails on for this process. Calling again can only add restrictions."""
+    """Switch the guard rails on for this process. Once on, a guard stays on; calling again can add allowed
+    hosts (used when the seller connects Amazon in the app), never remove a guard."""
     with _lock:
-        _state["hosts"] = {h.lower() for h in (AI_HOSTS | _proxy_hosts() | set(extra_hosts or ()))}
+        _state["hosts"] = set(_state["hosts"]) | {h.lower() for h in (AI_HOSTS | _proxy_hosts() | set(extra_hosts or ()))}
         _state["roots"] = sorted({_norm(str(data_dir)), _norm(tempfile.gettempdir())})
         _state["network"] = _state["network"] or network
         _state["files"] = _state["files"] or files

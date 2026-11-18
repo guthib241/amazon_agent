@@ -288,3 +288,90 @@ def test_approval_shows_done_immediately(ui):
     call(ui, f"/api/products/{slug}/published", "POST", {})
     p = next(x for x in js(call(ui, "/api/state"))["products"] if x["slug"] == slug)
     assert p["next"] is None and p["message"].startswith("Up to date")
+
+
+def _ready_product(ui, card=None):
+    s = ui.settings()
+    slug = js(call(ui, "/api/products", "POST", {"card": card or CARD}))["slug"]
+    for f, d in (("poe_search_terms.csv", "poe"), ("tst_week46.csv", "top_search_terms")):
+        shutil.copy(SAMPLES / f, s.products_dir / slug / "raw" / d)
+    run_all(s, ui.ledger, LLM(s, ui.ledger, transport=FakeTransport()))
+    return slug
+
+
+def test_draft_editor_checks_live_and_saves_my_version(ui):
+    slug = _ready_product(ui)
+    d = js(call(ui, f"/api/products/{slug}"))
+    a = d["drafts"]["variants"][0]
+    assert a["coverage"]["total"] > 0
+    bad = {**{k: a[k] for k in ("title", "item_highlights", "bullets", "description", "backend")},
+           "title": "Trailo Best Water Bottle!"}
+    r = js(call(ui, f"/api/products/{slug}/drafts/check", "POST", {"listing": bad}))
+    assert {e["code"] for e in r["report"]["errors"]} >= {"subjective", "banned_chars"}
+    good = {**bad, "title": "Trailo Insulated Water Bottle 750 ml, Stainless Steel"}
+    r = js(call(ui, f"/api/products/{slug}/drafts/check", "POST", {"listing": good, "refill_backend": True}))
+    assert r["report"]["ok"] and r["backend"] and "trailo" not in r["backend"].lower()
+    saved = js(call(ui, f"/api/products/{slug}/drafts/save", "POST", {"version": "v001", "base_label": "A", "listing": good}))
+    assert saved["label"] == "A2" and saved["status"] == "ok"
+    assert call(ui, f"/api/products/{slug}/approve", "POST", {"version": "v001", "label": "A2"})[0] == 200
+
+
+def test_business_report_fills_history(ui):
+    slug = _ready_product(ui, dict(CARD, asin="B0EXAMPLE9"))
+    data = (SAMPLES / "business_report.csv").read_bytes()
+    r = call(ui, f"/api/products/{slug}/business_report?date=2026-11-15&name=br.csv", "POST", raw=data)
+    assert r[0] == 200, r[2]
+    vals = js(r)["values"]
+    assert vals["sessions"] == 1240 and vals["page_views"] == 1610 and vals["units_ordered"] == 58
+    assert vals["conversion_pct"] == 4.68
+    m = js(call(ui, f"/api/products/{slug}"))["metrics"][0]
+    assert m["date"] == "2026-11-15" and m["sessions"] == "1240"
+    # without an ASIN and with two rows, the agent asks for the ASIN instead of guessing
+    slug2 = js(call(ui, "/api/products", "POST", {"card": dict(CARD, product_name="Other bottle")}))["slug"]
+    r = call(ui, f"/api/products/{slug2}/business_report?date=2026-11-15&name=br.csv", "POST", raw=data)
+    assert r[0] == 400 and "ASIN" in js(r)["error"]
+
+
+def test_export_approved_listings(ui):
+    slug = _ready_product(ui)
+    call(ui, f"/api/products/{slug}/approve", "POST", {"version": "v001", "label": "B"})
+    status, headers, body = call(ui, "/api/export/approved.csv")
+    assert status == 200 and "attachment" in headers["Content-Disposition"]
+    text = body.decode("utf-8-sig")
+    assert text.splitlines()[0].startswith("product,brand,store,asin") and "Trailo Stainless Steel" in text
+
+
+def test_settings_for_half_price_and_watcher(ui, tmp_path):
+    assert call(ui, "/api/settings", "POST", {"batch_mode": "sometimes"})[0] == 400
+    assert call(ui, "/api/settings", "POST", {"watch_folder": str(tmp_path / "nope")})[0] == 400
+    folder = tmp_path / "dl"
+    folder.mkdir()
+    assert call(ui, "/api/settings", "POST", {"batch_mode": "overnight", "watch_downloads": True,
+                                              "watch_folder": str(folder)})[0] == 200
+    st = js(call(ui, "/api/state"))["settings"]
+    assert st["batch_mode"] == "overnight" and st["watch_dir"] == str(folder)
+
+
+def test_downloads_folder_is_sorted_or_sent_to_inbox(ui, tmp_path):
+    folder = tmp_path / "Downloads"
+    folder.mkdir()
+    call(ui, "/api/settings", "POST", {"watch_downloads": True, "watch_folder": str(folder)})
+    bottle = js(call(ui, "/api/products", "POST", {"card": dict(CARD, asin="B0EXAMPLE9")}))["slug"]
+    shutil.copy(SAMPLES / "poe_search_terms.csv", folder / "poe_download.csv")
+    shutil.copy(SAMPLES / "sqp_week46.csv", folder / "sqp_download.csv")
+    (folder / "holiday_photos_list.csv").write_text("name,size\nbeach.jpg,2\n", encoding="utf-8")
+    r = js(call(ui, "/api/inbox/scan", "POST", {}))
+    assert r["added"] == 2 and r["inbox"] == 0
+    raw = ui.settings().products_dir / bottle / "raw"
+    assert (raw / "poe" / "poe_download.csv").exists() and (raw / "sqp" / "sqp_download.csv").exists()
+    assert (folder / "poe_download.csv").exists()                     # originals are never moved
+    assert js(call(ui, "/api/inbox/scan", "POST", {}))["added"] == 0  # each file only once
+    # a second bottle product makes the next file ambiguous: it waits in the inbox
+    other = js(call(ui, "/api/products", "POST", {"card": dict(CARD, product_name="Bottle two")}))["slug"]
+    shutil.copy(SAMPLES / "tst_week46.csv", folder / "tst_download.csv")
+    assert js(call(ui, "/api/inbox/scan", "POST", {}))["inbox"] == 1
+    inbox = js(call(ui, "/api/state"))["inbox"]
+    assert inbox[0]["name"] == "tst_download.csv"
+    assert call(ui, "/api/inbox", "POST", {"id": inbox[0]["id"], "slug": other})[0] == 200
+    assert (ui.settings().products_dir / other / "raw" / "top_search_terms" / "tst_download.csv").exists()
+    assert js(call(ui, "/api/state"))["inbox"] == []

@@ -33,11 +33,15 @@ from ..config import ConfigError, HARD_CEILING_USD, Settings, load_settings, mod
 from ..fsutil import atomic_write_bytes, atomic_write_json, atomic_write_text, read_csv_dicts, read_json
 from ..keywords.importers import SUPPORTED, raw_files
 from ..ledger import BudgetExceeded, Ledger
-from ..listing.approve import ApprovalError, METRICS_HEADER, add_metrics, approve_variant, mark_published
+from ..inbox import read_inbox
+from ..inbox import resolve as watch_resolve
+from ..inbox import scan as watch_scan
+from ..listing.approve import (ApprovalError, METRICS_HEADER, add_metrics, approve_variant, export_approved,
+                               mark_published, parse_business_report)
 from ..llm import LLM, LLMError, LLMFatalError, LLMTemporaryError, LLMUnavailable
 from ..llm.schema import STR, obj
 from ..logs import get_logger
-from ..pipeline import STEP_NAMES, last_known_state, latest_version, list_products
+from ..pipeline import STEP_NAMES, estimate_run_cost, last_known_state, latest_version, list_products
 from ..product.card import FIELD_HELP, LIST_FIELDS, TEXT_FIELDS, facts_hash, load_card, missing_fields, normalise, \
     save_card, slugify, writer_facts
 from ..product.intake import unique_slug
@@ -47,7 +51,8 @@ log = get_logger("ui")
 STATIC = Path(__file__).resolve().parent / "static"
 IS_WINDOWS = platform.system() == "Windows"
 MAX_UPLOAD = 50 * 1024 * 1024
-FILE_KINDS = {"poe": "Product Opportunity Explorer", "top_search_terms": "Top Search Terms", "other": "Your own lists"}
+FILE_KINDS = {"poe": "Product Opportunity Explorer", "top_search_terms": "Top Search Terms",
+              "sqp": "Search Query Performance", "other": "Your own lists"}
 STEP_LABELS = {"card": "Card", "seeds": "Seeds", "files": "Files", "import": "Read", "relevance": "Fit",
                "score": "Score", "plan": "Groups", "write": "Write", "review": "Review", "approval": "Approve"}
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -121,6 +126,9 @@ class AgentUI:
         self.httpd: ThreadingHTTPServer | None = None
         self._auto_timer: threading.Timer | None = None
         self.auto_run_delay_s = 4.0
+        self._estimate: tuple[float, dict] | None = None
+        self.spapi_http = None                          # tests inject a fake Amazon
+        self._stop = threading.Event()
         self.started_at = datetime.now().astimezone().isoformat(timespec="seconds")
 
     # ------------------------------------------------------------ helpers
@@ -290,9 +298,15 @@ class AgentUI:
                          "budget_total_usd": s.budget_total_usd, "budget_daily_usd": s.budget_daily_usd,
                          "share_keyword_text": s.share_keyword_text, "strong_review": s.strong_review,
                          "auto_seeds": s.auto_seeds, "auto_approve": s.auto_approve, "auto_retry": s.auto_retry,
-                         "auto_run_on_files": s.auto_run_on_files,
+                         "auto_run_on_files": s.auto_run_on_files, "batch_mode": s.batch_mode,
+                         "watch_downloads": s.watch_downloads, "watch_folder": s.watch_folder,
+                         "watch_dir": str(s.watch_dir),
                          "choices": model_choices()},
             "last_error": self.last_error(),
+            "amazon": self.amazon_state(s),
+            "estimate": self.estimate(),
+            "inbox": [{k: i[k] for k in ("id", "name", "kind_name", "rows", "candidates", "found_at")}
+                      for i in read_inbox(s)],
             "schedule": self.schedule_status(),
             "sandbox": {
                 "worker": {"network": sorted(sandbox.AI_HOSTS), "files": str(s.data_dir), "programs": False},
@@ -301,6 +315,218 @@ class AgentUI:
             "platform": platform.system(),
             "data_dir": str(s.data_dir),
         }
+
+    def estimate(self) -> dict:
+        if self._estimate and time.monotonic() - self._estimate[0] < 20:
+            return self._estimate[1]
+        try:
+            est = estimate_run_cost(self.settings(), self.ledger)
+        except Exception as exc:
+            log.warning("estimate failed: %s", exc)
+            est = {"usd": None}
+        self._estimate = (time.monotonic(), est)
+        return est
+
+    # ------------------------------------------------------------ downloads watcher
+    def watch_loop(self, interval_s: float = 60.0) -> None:
+        while not self._stop.wait(interval_s):
+            try:
+                s = self.settings()
+                if s.watch_downloads:
+                    act = activity.Activity(self.ledger, None)
+                    activity.use(act)
+                    try:
+                        counts = watch_scan(s, self.ledger)
+                    finally:
+                        activity.use(None)
+                    if counts.get("added"):
+                        self._estimate = None
+                        if s.auto_run_on_files:
+                            self._maybe_auto_run(None)
+            except Exception as exc:
+                log.warning("downloads watcher: %s", exc)
+
+    def inbox_action(self, body: dict) -> dict:
+        s = self.settings()
+        slug = body.get("slug") or None
+        if slug:
+            self.product_dir(slug)
+        try:
+            out = watch_resolve(s, self.ledger, str(body.get("id", "")), slug)
+        except (KeyError, FileNotFoundError) as exc:
+            raise ApiError(400, str(exc).strip("'")) from exc
+        if slug:
+            activity.Activity(self.ledger, None).emit("info", "Added a file from your Downloads folder", product=slug)
+            self._maybe_auto_run(slug)
+        return out
+
+    def scan_now(self) -> dict:
+        s = self.settings()
+        act = activity.Activity(self.ledger, None)
+        activity.use(act)
+        try:
+            counts = watch_scan(s, self.ledger)
+        finally:
+            activity.use(None)
+        return {"ok": True, **counts, "folder": str(s.watch_dir)}
+
+    # ------------------------------------------------------------ draft editor
+    def _evaluate(self, slug: str, listing: dict, refill: bool) -> dict:
+        from ..keywords.brain import coverage, pack_backend
+        from ..listing.rules import check_listing
+
+        s = self.settings()
+        pdir = self.product_dir(slug)
+        card = load_card(pdir)
+        store = rules_for(card["store"], s.store_overrides_path)
+        scored = read_json(pdir / "processed" / "keywords_scored.json", []) or []
+        brands = read_json(pdir / "processed" / "brands.json", []) or []
+        v = {"title": str(listing.get("title", "")).strip(),
+             "item_highlights": str(listing.get("item_highlights", "")).strip(),
+             "bullets": [str(b).strip() for b in listing.get("bullets", []) if str(b).strip()],
+             "description": str(listing.get("description", "")).strip(),
+             "backend": str(listing.get("backend", "")).strip()}
+        shown = " ".join([v["title"], v["item_highlights"]] + v["bullets"])
+        if refill or not v["backend"]:
+            v["backend"] = pack_backend(scored=scored, shown_text=shown, card=card, brands=brands,
+                                        limit_bytes=store.backend_max_bytes)
+        v["report"] = check_listing(v, card, store, brands).to_dict()
+        v["coverage"] = coverage(shown, scored, card["language"], v["backend"])
+        return v
+
+    def draft_check(self, slug: str, body: dict) -> dict:
+        v = self._evaluate(slug, body.get("listing") or {}, bool(body.get("refill_backend")))
+        return {"backend": v["backend"], "report": v["report"], "coverage": v["coverage"]}
+
+    def draft_save(self, slug: str, body: dict) -> dict:
+        from ..listing.export import paste_ready
+
+        pdir = self.product_dir(slug)
+        version = str(body.get("version", ""))
+        vdir = pdir / "drafts" / version
+        data = read_json(vdir / "variants.json", None)
+        if not data:
+            raise ApiError(404, "Draft not found.")
+        base = re.sub(r"\d+$", "", str(body.get("base_label", "A"))) or "A"
+        taken = {v["label"] for v in data["variants"]}
+        n = 2
+        while f"{base}{n}" in taken:
+            n += 1
+        label = f"{base}{n}"
+        v = self._evaluate(slug, body.get("listing") or {}, bool(body.get("refill_backend")))
+        v.update({"label": label, "notes": f"Edited by you from draft {body.get('base_label')}", "keywords_used": [],
+                  "repairs": [{"model_tier": "you", "model": "edited by you", "problems": []}],
+                  "status": "ok" if v["report"]["ok"] else "needs_human"})
+        data["variants"].append(v)
+        card = load_card(pdir)
+        store = rules_for(card["store"], self.settings().store_overrides_path)
+        atomic_write_text(vdir / f"variant_{label}.txt", paste_ready(v, store, card["brand"], version))
+        atomic_write_json(vdir / "variants.json", data)
+        self.ledger.event("draft_edited", f"{version} {label} from {body.get('base_label')}", slug)
+        activity.Activity(self.ledger, None).emit("info", f"You edited draft {body.get('base_label')} (saved as {label})",
+                                                  product=slug)
+        return {"ok": True, "label": label, "status": v["status"]}
+
+    def business_report(self, slug: str, day: str, name: str, data: bytes) -> dict:
+        pdir = self.product_dir(slug)
+        try:
+            date.fromisoformat(day)
+        except ValueError as exc:
+            raise ApiError(400, "Use a date like 2026-11-20.") from exc
+        name = re.sub(r"[^\w.\- ()]+", "_", Path(name or "report.csv").name)
+        if Path(name).suffix.lower() not in (".csv", ".xlsx", ".tsv", ".txt"):
+            raise ApiError(400, "Use the .csv file from Business Reports.")
+        target = pdir / "reports" / "business" / f"{day}_{name}"
+        atomic_write_bytes(target, data)
+        card = load_card(pdir)
+        try:
+            values = parse_business_report(target, card["asin"])
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        add_metrics(pdir, slug, self.ledger, {**values, "date": day, "notes": "from Business Report"})
+        activity.Activity(self.ledger, None).emit("info", f"Read your Business Report for {day}", product=slug)
+        return {"ok": True, "values": values}
+
+    def export_csv(self) -> bytes:
+        s = self.settings()
+        out = s.reports_dir / "approved_listings.csv"
+        export_approved(s.products_dir, list_products(s), out)
+        return out.read_bytes()
+
+    # ------------------------------------------------------------ Amazon connection (read-only SP-API)
+    def amazon_state(self, s: Settings) -> dict:
+        from ..spapi import load_credentials
+
+        connected = load_credentials(s.spapi_region) is not None
+        return {"connected": connected, "region": s.spapi_region, "marketplace_id": s.spapi_marketplace_id,
+                "client_id": keystore.mask(keystore.get_secret("spapi_client_id")) if connected else ""}
+
+    def amazon_save(self, body: dict) -> dict:
+        from ..spapi import save_credentials, sandbox_hosts
+
+        s = self.settings()
+        region = str(body.get("region", ""))
+        if region not in ("na", "eu", "fe"):
+            raise ApiError(400, "Choose the Amazon region of your store (North America, Europe or Far East).")
+        try:
+            save_credentials(str(body.get("client_id", "")), str(body.get("client_secret", "")),
+                             str(body.get("refresh_token", "")))
+            save_ui_settings(s.data_dir, {"spapi_region": region,
+                                          "spapi_marketplace_id": str(body.get("marketplace_id", ""))})
+        except (ValueError, keystore.KeyStoreUnavailable, ConfigError) as exc:
+            raise ApiError(400, str(exc)) from exc
+        if sandbox.status()["on"]:
+            sandbox.install(data_dir=s.data_dir, network=True, files=True, programs=False,
+                            extra_hosts=sandbox_hosts(region))
+        self.ledger.event("amazon_keys", "Amazon read-only keys saved")
+        return {"ok": True}
+
+    def amazon_test(self) -> dict:
+        from ..spapi import SpApiClient, SpApiError, load_credentials
+
+        s = self.settings()
+        creds = load_credentials(s.spapi_region)
+        if creds is None:
+            raise ApiError(400, "Add your Amazon keys first.")
+        try:
+            markets = SpApiClient(creds, http=self.spapi_http).marketplaces()
+        except SpApiError as exc:
+            raise ApiError(400, str(exc)) from exc
+        except Exception as exc:
+            raise ApiError(503, f"Couldn't reach Amazon: {exc}") from exc
+        activity.Activity(self.ledger, None).info(f"Connected to Amazon (read-only): {len(markets)} store(s) found")
+        return {"ok": True, "marketplaces": markets}
+
+    def amazon_remove(self) -> dict:
+        from ..spapi import delete_credentials
+
+        delete_credentials()
+        save_ui_settings(self.settings().data_dir, {"spapi_region": "", "spapi_marketplace_id": ""})
+        self.ledger.event("amazon_keys", "Amazon keys removed")
+        return {"ok": True}
+
+    def amazon_fetch_sqp(self, slug: str) -> dict:
+        from ..spapi import SpApiClient, SpApiError, fetch_sqp, load_credentials
+
+        s = self.settings()
+        pdir = self.product_dir(slug)
+        card = load_card(pdir)
+        creds = load_credentials(s.spapi_region)
+        if creds is None or not s.spapi_marketplace_id:
+            raise ApiError(400, "Connect Amazon in Settings first (read-only keys and your store).")
+        if not card["asin"]:
+            raise ApiError(400, "Add your ASIN to the product card first.")
+        try:
+            path, n = fetch_sqp(SpApiClient(creds, http=self.spapi_http), s.spapi_marketplace_id, card["asin"], pdir)
+        except SpApiError as exc:
+            raise ApiError(400, str(exc)) from exc
+        except Exception as exc:
+            raise ApiError(503, f"Couldn't reach Amazon: {exc}") from exc
+        self.ledger.set_job_run(f"sqp:{slug}")
+        activity.Activity(self.ledger, None).emit("info", f"Got {n} searches from Amazon's Search Query Performance",
+                                                  product=slug)
+        self._maybe_auto_run(slug)
+        return {"ok": True, "rows": n, "file": path.name}
 
     # ------------------------------------------------------------ agent page
     def job_model(self, s: Settings, purpose: str, tier: str) -> str:
@@ -388,16 +614,22 @@ class AgentUI:
         scored = read_json(pdir / "processed" / "keywords_scored.json", []) or []
         keywords = [{"term": k["term"], "score": k["score"], "label": k["label"], "volume": k.get("volume"),
                      "sfr": k.get("sfr"), "eligible": k["eligible"], "why": k["excluded_because"],
-                     "sources": k.get("sources", [])} for k in scored[:150]]
+                     "sources": k.get("sources", []), "signals": k.get("signals", []),
+                     "opportunity": k.get("opportunity"), "sqp_volume": (k.get("extra") or {}).get("sqp_volume")}
+                    for k in scored[:150]]
         version = latest_version(pdir)
         drafts = None
         if version:
             data = read_json(pdir / "drafts" / version / "variants.json", {}) or {}
             review = read_json(pdir / "drafts" / version / "review.json", None)
             drafts = {"version": version, "created_at": data.get("created_at"), "review": review,
+                      "note": data.get("note", ""),
                       "variants": [{k: v.get(k) for k in ("label", "title", "item_highlights", "bullets",
-                                                          "description", "backend", "report", "status", "notes")}
-                                   | {"repairs": len(v.get("repairs", []))} for v in data.get("variants", [])]}
+                                                          "description", "backend", "report", "status", "notes",
+                                                          "coverage")}
+                                   | {"repairs": len(v.get("repairs", [])),
+                                      "fixed_by": [r.get("model") for r in v.get("repairs", [])]}
+                                   for v in data.get("variants", [])]}
         store = rules_for(card["store"], s.store_overrides_path)
         return {
             "summary": summary,
@@ -757,6 +989,12 @@ def _make_handler(app: AgentUI):
                     return self._json(200, app.stores())
                 if url.path == "/api/agent":
                     return self._json(200, app.agent_info())
+                if url.path == "/api/export/approved.csv":
+                    body = app.export_csv()
+                    self._headers(200, "text/csv; charset=utf-8", {
+                        "Content-Disposition": 'attachment; filename="approved_listings.csv"'}, length=len(body))
+                    self.wfile.write(body)
+                    return
                 m = re.fullmatch(r"/api/products/([\w\-]+)", url.path)
                 if m:
                     return self._json(200, app.product_detail(m.group(1)))
@@ -836,6 +1074,16 @@ def _make_handler(app: AgentUI):
                 if p == "/api/schedule":
                     b = self._json_body()
                     return self._json(200, app.schedule(bool(b.get("install", True)), b.get("time", "02:30")))
+                if p == "/api/amazon/keys":
+                    return self._json(200, app.amazon_save(self._json_body()))
+                if p == "/api/amazon/test":
+                    return self._json(200, app.amazon_test())
+                if p == "/api/amazon/remove":
+                    return self._json(200, app.amazon_remove())
+                if p == "/api/inbox":
+                    return self._json(200, app.inbox_action(self._json_body()))
+                if p == "/api/inbox/scan":
+                    return self._json(200, app.scan_now())
                 if p == "/api/products/extract":
                     return self._json(200, app.extract(self._json_body()))
                 if p == "/api/products":
@@ -843,6 +1091,10 @@ def _make_handler(app: AgentUI):
                 m = re.fullmatch(r"/api/products/([\w\-]+)/(\w+)(?:/(\w+))?", p)
                 if m:
                     slug, action, sub = m.groups()
+                    if action == "business_report" and sub is None:
+                        day = (q.get("date") or [""])[0]
+                        name = (q.get("name") or [""])[0]
+                        return self._json(200, app.business_report(slug, day, name, self._read_body()))
                     if action == "files" and sub is None:
                         kind = (q.get("kind") or [""])[0]
                         name = (q.get("name") or [""])[0]
@@ -858,6 +1110,9 @@ def _make_handler(app: AgentUI):
                         ("metrics", None): lambda: app.metrics(slug, body),
                         ("retry", None): lambda: app.retry(slug, body),
                         ("run", None): lambda: app.start_run(slug),
+                        ("drafts", "check"): lambda: app.draft_check(slug, body),
+                        ("sqp", "fetch"): lambda: app.amazon_fetch_sqp(slug),
+                        ("drafts", "save"): lambda: app.draft_save(slug, body),
                     }
                     fn = routes.get((action, sub))
                     if fn:
@@ -888,11 +1143,15 @@ def serve(root: Path | None = None, port: int = 8765, open_browser: bool = True)
     app = AgentUI(root=root)
     httpd = app.make_server(port=port)
     s = app.settings()
-    sandbox.install(data_dir=s.data_dir, network=True, files=True, programs=False)
+    from ..spapi import load_credentials, sandbox_hosts
+
+    extra = sandbox_hosts(s.spapi_region) if load_credentials(s.spapi_region) else set()
+    sandbox.install(data_dir=s.data_dir, network=True, files=True, programs=False, extra_hosts=extra)
     url = app.url()
     print("amazon_agent is running on this PC only.")
     print(f"Open: {url}")
     print("Keep this window open while you use the agent. Closing it stops the screen; a run already going continues.")
+    threading.Thread(target=app.watch_loop, name="downloads-watcher", daemon=True).start()
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:

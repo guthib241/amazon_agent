@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable
 
@@ -15,6 +17,7 @@ from ..textutil import contains_phrase, find_asins, norm_text, stopwords, unsupp
 LABEL_SCORE = {"exact": 1.0, "close": 0.7, "loose": 0.35, "unrelated": 0.0, "wrong_attribute": 0.0}
 GENERIC_BRANDS = {"generic", "unbranded", "n a", "na", "none", "no brand", "-"}
 BATCH = 120
+PARALLEL = 4      # keyword batches sent to the AI model at the same time
 
 
 class Stopped(Exception):
@@ -78,45 +81,99 @@ def run_relevance(*, llm: LLM | None, card: dict, keywords: list[dict], store_pa
     if not use_ai and todo:
         act.info("Using word-matching rules (keyword sharing with the AI model is off or no API key)")
     n_batches = (len(todo) + BATCH - 1) // BATCH
-    for start in range(0, len(todo), BATCH):
-        if should_stop():
-            raise Stopped("paused during relevance")
-        batch = todo[start:start + BATCH]
-        if use_ai:
-            act.info(f"Batch {start // BATCH + 1} of {n_batches}: {len(batch)} keywords",
-                     done=start // BATCH, total=n_batches)
-        if use_ai:
+    batches = [todo[i:i + BATCH] for i in range(0, len(todo), BATCH)]
+    if not use_ai:
+        for batch in batches:
+            if should_stop():
+                raise Stopped("paused during relevance")
+            for k in batch:
+                results[k["norm"]] = {"label": _rule_label(k["term"], card), "brand": "", "by": "rules"}
+            atomic_write_json(store_path, saved)
+        atomic_write_json(store_path, saved)
+        return results
+
+    # Several batches at once (faster). Each finished batch is saved straight away, so a restart
+    # only re-asks the batches that had not finished.
+    lock = threading.Lock()
+    done = [0]
+
+    def one(batch):
+        activity.use(act)
+        try:
+            if should_stop():
+                raise Stopped("paused during relevance")
             items = [{"id": i, "term": k["term"]} for i, k in enumerate(batch)]
             answer = ai_tasks.judge_relevance(llm, facts, items, lang, product)
             by_id = {a["id"]: a for a in answer}
-            for i, k in enumerate(batch):
-                a = by_id.get(i)
-                if a is None:
-                    continue  # missing answer: asked again on the next run
-                results[k["norm"]] = {"label": a["label"], "brand": a["brand"].strip(), "by": "ai"}
-        else:
-            for k in batch:
-                results[k["norm"]] = {"label": _rule_label(k["term"], card), "brand": "", "by": "rules"}
-        atomic_write_json(store_path, saved)
-        if use_ai:
-            got = sum(1 for k in batch if k["norm"] in results)
-            act.info(f"Got answers for {got} keywords", done=start // BATCH + 1, total=n_batches)
+            with lock:
+                for i, k in enumerate(batch):
+                    a = by_id.get(i)
+                    if a is not None:   # missing answer: asked again on the next run
+                        results[k["norm"]] = {"label": a["label"], "brand": a["brand"].strip(), "by": "ai"}
+                atomic_write_json(store_path, saved)
+                done[0] += 1
+                act.info(f"Got answers for batch {done[0]} of {n_batches} ({len(batch)} keywords)",
+                         done=done[0], total=n_batches)
+        finally:
+            activity.use(None)
+
+    workers = max(1, min(PARALLEL, n_batches))
+    if n_batches:
+        act.info(f"Checking {len(todo)} keywords in {n_batches} batch{'es' if n_batches != 1 else ''}"
+                 + (f", {workers} at a time" if workers > 1 else ""), done=0, total=n_batches)
+    errors = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(one, b) for b in batches]
+        for f in as_completed(futures):
+            try:
+                f.result()
+            except BaseException as exc:  # finish the others, then report the first problem
+                errors.append(exc)
+    if errors:
+        raise errors[0]
     atomic_write_json(store_path, saved)
     return results
 
 
 # ---------------------------------------------------------------- scoring
+def _opportunity(extra: dict) -> tuple[float, list[str]]:
+    """0..1, higher = easier to win. Uses only numbers from your own downloads (kept on this PC)."""
+    parts, why = [], []
+    if extra.get("top3_click_share") is not None:
+        c = min(100.0, float(extra["top3_click_share"]))
+        parts.append(1 - c / 100)
+        why.append(f"top 3 products take {c:.0f}% of clicks")
+    if extra.get("growth_pct") is not None:
+        g = float(extra["growth_pct"])
+        parts.append(max(0.0, min(1.0, 0.5 + g / 200)))
+        if abs(g) >= 10:
+            why.append(f"searches {'growing' if g > 0 else 'falling'} {g:+.0f}%")
+    if extra.get("imp_total"):
+        share = 100 * (extra.get("imp_mine") or 0) / extra["imp_total"]
+        parts.append(max(0.0, 1 - share / 30))   # little visibility yet = room to grow
+        why.append(f"you get {share:.1f}% of impressions")
+    if not parts:
+        return 0.5, why
+    return sum(parts) / len(parts), why
+
+
+def _log_scores(values: list[int | None]) -> list[float]:
+    mx = max((v for v in values if v), default=0)
+    return [math.log10(1 + v) / math.log10(1 + mx) if v and mx > 0 else 0.0 for v in values]
+
+
 def score_keywords(card: dict, keywords: list[dict], relevance: dict, brands: list[str]) -> list[dict]:
     card = normalise(card)
     own = card["brand"]
     number_text = number_facts_text(card)
     seeds = {norm_text(s) for s in card["seed_words"]}
-    vols = [k["volume"] for k in keywords if k.get("volume")]
+    poe_scores = _log_scores([k.get("volume") for k in keywords])
+    sqp_scores = _log_scores([(k.get("extra") or {}).get("sqp_volume") for k in keywords])
     ranks = [k["sfr"] for k in keywords if k.get("sfr")]
-    max_v = max(vols) if vols else 0
     worst_rank = max(max(ranks) if ranks else 1, 1_000_000)
     out = []
-    for k in keywords:
+    for idx, k in enumerate(keywords):
+        extra = k.get("extra") or {}
         rel = relevance.get(k["norm"], {})
         label = rel.get("label", "unjudged")
         reasons = []
@@ -124,16 +181,20 @@ def score_keywords(card: dict, keywords: list[dict], relevance: dict, brands: li
         if rel.get("brand") and norm_text(rel["brand"]) != norm_text(own):
             other_brand = other_brand or rel["brand"]
         own_brand = bool(own) and contains_phrase(k["term"], own)
-        vol_score = 0.0
-        if k.get("volume"):
-            vol_score = math.log10(1 + k["volume"]) / math.log10(1 + max_v) if max_v > 0 else 0.0
+        vol_score = max(poe_scores[idx], sqp_scores[idx])
         if k.get("sfr"):
-            rank_score = 1 - math.log10(k["sfr"]) / math.log10(worst_rank)
-            vol_score = max(vol_score, rank_score)
-        bonus = 0.1 if {"poe", "tst"} <= set(k["sources"]) else 0.0
+            vol_score = max(vol_score, 1 - math.log10(k["sfr"]) / math.log10(worst_rank))
+        opp, signals = _opportunity(extra)
+        bonus = 0.1 if len({"poe", "tst", "sqp"} & set(k["sources"])) >= 2 else 0.0
         if k["norm"] in seeds:
             bonus += 0.05
-        score = 0.6 * LABEL_SCORE.get(label, 0.0) + 0.4 * vol_score + bonus
+        if extra.get("purch_mine"):
+            bonus += 0.08
+            signals.append(f"you made {extra['purch_mine']} sales from this search")
+        elif extra.get("clicks_mine"):
+            bonus += 0.03
+            signals.append(f"you got {extra['clicks_mine']} clicks from this search")
+        score = 0.55 * LABEL_SCORE.get(label, 0.0) + 0.35 * vol_score + 0.10 * opp + bonus
         if label in ("unrelated", "wrong_attribute", "unjudged"):
             reasons.append(f"relevance: {label}")
         if other_brand:
@@ -151,6 +212,8 @@ def score_keywords(card: dict, keywords: list[dict], relevance: dict, brands: li
             "label": label,
             "brand_found": other_brand,
             "volume_score": round(vol_score, 4),
+            "opportunity": round(opp, 3),
+            "signals": signals,
             "score": round(score, 4) if eligible else 0.0,
             "eligible": eligible,
             "excluded_because": "; ".join(reasons),
@@ -158,6 +221,38 @@ def score_keywords(card: dict, keywords: list[dict], relevance: dict, brands: li
         })
     out.sort(key=lambda r: (-r["score"], -(r.get("volume") or 0), r.get("sfr") or 10**9, r["norm"]))
     return out
+
+
+# ---------------------------------------------------------------- coverage
+def _weight(k: dict) -> float:
+    return 0.05 + float(k.get("volume_score") or 0)
+
+
+def coverage(text: str, scored: list[dict], lang: str, backend: str = "") -> dict:
+    """Share of the relevant search demand whose every word appears in the listing (title, highlights,
+    bullets, backend). Amazon matches words, so a query is covered when all its words are present."""
+    sw = stopwords(lang)
+    have = set(words(text + " " + backend))
+    total = covered = 0.0
+    n_total = n_cov = 0
+    missing = []
+    for k in scored:
+        if not k.get("eligible") or k.get("label", "exact") not in ("exact", "close"):
+            continue
+        need = set(words(k["term"])) - sw
+        if not need:
+            continue
+        w = _weight(k)
+        total += w
+        n_total += 1
+        if need <= have:
+            covered += w
+            n_cov += 1
+        else:
+            missing.append((w, k["term"], sorted(need - have)))
+    missing.sort(key=lambda x: -x[0])
+    return {"pct": round(100 * covered / total, 1) if total else 0.0, "covered": n_cov, "total": n_total,
+            "top_missing": [{"term": t, "missing_words": m} for _, t, m in missing[:8]]}
 
 
 # ---------------------------------------------------------------- intent groups
@@ -223,7 +318,13 @@ def build_plan(scored: list[dict], groups: list[dict], share_text: bool) -> dict
                                   "terms": [k["term"] for k in members[:8]]})
     ranked_groups.sort(key=lambda g: -g["weight"])
     long_tail = [k for k in eligible if k["words"] >= 3 and k["label"] == "exact"]
-    targets = [k["term"] for k in long_tail[:3]]
+    # Amazon's Choice is per search: favour long searches with real demand that are not owned by a few
+    # products, and searches that already bring you sales (research/04).
+    def target_value(k):
+        proof = 1.0 if (k.get("extra") or {}).get("purch_mine") else 0.0
+        has_data = 1.0 if (k.get("volume") or k.get("sfr") or (k.get("extra") or {}).get("sqp_volume")) else 0.0
+        return 0.45 * k["volume_score"] + 0.3 * k.get("opportunity", 0.5) + 0.15 * proof + 0.1 * has_data
+    targets = [k["term"] for k in sorted(long_tail, key=lambda k: -target_value(k))[:3]]
     plan = {"title_keywords": title_kw, "groups": [{k: v for k, v in g.items() if k != "weight"} for g in ranked_groups[:6]],
             "target_phrases": targets}
     if not share_text:
@@ -234,8 +335,9 @@ def build_plan(scored: list[dict], groups: list[dict], share_text: bool) -> dict
 
 # ---------------------------------------------------------------- backend search terms
 def pack_backend(*, scored: list[dict], shown_text: str, card: dict, brands: list[str], limit_bytes: int) -> str:
-    """Fill the backend field with new words (not already shown in title/highlights/bullets), best keywords first.
-    Never brands (own or others), ASINs, promo words, or numbers that are not product facts."""
+    """Fill the backend field with the words that complete the most search demand per byte.
+    Only words not already shown (title, highlights, bullets). Never brands (own or others), ASINs,
+    promo words, or numbers that are not product facts. Only close-fit keywords count."""
     from ..listing.rules import PROMO_PHRASES, SUBJECTIVE_WORDS
 
     c = normalise(card)
@@ -245,26 +347,49 @@ def pack_backend(*, scored: list[dict], shown_text: str, card: dict, brands: lis
     blocked_words = {norm_text(b) for b in blocked_phrases if b and len(norm_text(b).split()) == 1}
     banned = {norm_text(p) for p in PROMO_PHRASES + SUBJECTIVE_WORDS if len(p.split()) == 1}
     number_text = number_facts_text(c)
-    out: list[str] = []
-    used = set()
-    size = 0
+
+    def ok_word(w: str) -> bool:
+        if w in sw or w in shown or w in blocked_words or w in banned or find_asins(w):
+            return False
+        return not (any(ch.isdigit() for ch in w) and unsupported_numbers(w, number_text))
+
+    # Each query still needs some words; a word's value = demand it helps complete.
+    queries = []
     for k in scored:
-        # Only close matches: Amazon treats irrelevant search terms as a policy problem.
         if not k["eligible"] or k.get("label", "exact") not in ("exact", "close"):
             continue
         if any(contains_phrase(k["term"], b) for b in blocked_phrases if b):
             continue
-        for w in words(k["term"]):
-            if w in sw or w in shown or w in used or w in blocked_words or w in banned:
+        need = [w for w in dict.fromkeys(words(k["term"])) if w not in sw and w not in shown]
+        if not need or not all(ok_word(w) for w in need):
+            usable = [w for w in need if ok_word(w)]
+            if not usable:
                 continue
-            if any(ch.isdigit() for ch in w) and unsupported_numbers(w, number_text):
+            need = usable
+        queries.append({"need": set(need), "w": _weight(k), "order": len(queries)})
+    chosen: list[str] = []
+    size = 0
+    while True:
+        gains: dict[str, float] = {}
+        first_seen: dict[str, int] = {}
+        for q in queries:
+            if not q["need"]:
                 continue
-            if find_asins(w):
-                continue
-            add = utf8_len(w) + (1 if out else 0)
+            for w in q["need"]:
+                gains[w] = gains.get(w, 0.0) + q["w"] / len(q["need"])
+                first_seen.setdefault(w, q["order"])
+        best, best_val = None, 0.0
+        for w, g in gains.items():
+            add = utf8_len(w) + (1 if chosen else 0)
             if size + add > limit_bytes:
                 continue
-            out.append(w)
-            used.add(w)
-            size += add
-    return " ".join(out)
+            val = g / add
+            if val > best_val or (val == best_val and best is not None and first_seen[w] < first_seen[best]):
+                best, best_val = w, val
+        if best is None:
+            break
+        chosen.append(best)
+        size += utf8_len(best) + (1 if len(chosen) > 1 else 0)
+        for q in queries:
+            q["need"].discard(best)
+    return " ".join(chosen)

@@ -119,3 +119,71 @@ def record_metrics(pdir: Path, product: str, ledger: Ledger,
     append_csv_row(pdir / "log" / "metrics.csv", METRICS_HEADER, values)
     ledger.event("metrics", f"metrics recorded for {values[0]}", product)
     say(f"Saved to {pdir / 'log' / 'metrics.csv'}")
+
+
+# ---------------------------------------------------------------- Business Report import
+def parse_business_report(path: Path, asin: str) -> dict:
+    """Read Seller Central > Reports > Business Reports > Detail Page Sales and Traffic (by child item)."""
+    from ..keywords.importers import _read_rows, _to_int, _to_pct
+    from ..textutil import norm_text
+
+    rows = _read_rows(Path(path))
+    head_i = next((i for i, r in enumerate(rows[:20]) if any("asin" in norm_text(c) for c in r)
+                   and any(w in norm_text(" ".join(r)) for w in ("sessions", "units ordered"))), None)
+    if head_i is None:
+        raise ValueError("This doesn't look like a Business Report (no ASIN and Sessions columns).")
+    hn = [norm_text(c) for c in rows[head_i]]
+
+    def col(*need, avoid=("b2b",)):
+        return next((i for i, h in enumerate(hn) if all(n in h for n in need) and not any(a in h for a in avoid)), None)
+
+    asin_col = col("child", "asin") if col("child", "asin") is not None else col("asin")
+    cols = {"sessions": col("sessions", "total") if col("sessions", "total") is not None else col("sessions", avoid=("b2b", "percentage")),
+            "page_views": col("page views", "total") if col("page views", "total") is not None else col("page views", avoid=("b2b", "percentage")),
+            "units_ordered": col("units ordered"),
+            "conversion_pct": col("unit session percentage")}
+    data = [r for r in rows[head_i + 1:] if r and any(c.strip() for c in r)]
+    if asin:
+        data = [r for r in data if asin_col is not None and asin_col < len(r) and r[asin_col].strip().upper() == asin]
+        if not data:
+            raise ValueError(f"Your ASIN {asin} isn't in this report.")
+    elif len(data) != 1:
+        raise ValueError("Add your ASIN to the product card so the agent can find the right row.")
+    row = data[0]
+    out = {}
+    for key, i in cols.items():
+        if i is not None and i < len(row) and row[i].strip():
+            out[key] = _to_pct(row[i]) if key == "conversion_pct" else _to_int(row[i])
+    if not out:
+        raise ValueError("No numbers found for this product in the report.")
+    return {k: ("" if v is None else v) for k, v in out.items()}
+
+
+# ---------------------------------------------------------------- export approved listings
+EXPORT_HEADER = ["product", "brand", "store", "asin", "approved_on", "published_on", "draft", "title",
+                 "item_highlights"] + [f"bullet_{i}" for i in range(1, 6)] + ["description", "backend_search_terms"]
+
+
+def export_approved(products_dir: Path, slugs: list[str], out_path: Path) -> int:
+    """One row per product with its latest approved listing: copy columns into Amazon's upload template."""
+    from ..fsutil import atomic_write_csv
+    from ..product.card import load_card
+
+    rows = []
+    for slug in slugs:
+        pdir = products_dir / slug
+        versions = read_csv_dicts(pdir / "log" / "listing_versions.csv")
+        if not versions:
+            continue
+        last = versions[-1]
+        data = read_json(pdir / "drafts" / last["draft_version"] / "variants.json", {}) or {}
+        v = next((x for x in data.get("variants", []) if x["label"] == last["variant"]), None)
+        if v is None:
+            continue
+        card = load_card(pdir)
+        bullets = (v.get("bullets") or []) + [""] * 5
+        rows.append([slug, card["brand"], card["store"], card["asin"], last["approved_on"], last.get("published_on", ""),
+                     f"{last['draft_version']} {last['variant']}", v["title"], v.get("item_highlights", "")]
+                    + bullets[:5] + [v.get("description", ""), v.get("backend", "")])
+    atomic_write_csv(out_path, EXPORT_HEADER, rows)
+    return len(rows)

@@ -77,6 +77,12 @@ class Settings:
     auto_approve: bool = False                 # approve the best draft that passes every check
     auto_retry: bool = False                   # retry failed steps once they are 6+ hours old
     auto_run_on_files: bool = False            # start a run as soon as keyword files are added in the app
+    batch_mode: str = "off"                    # off | overnight | always: half-price batch requests (slower)
+    batch_max_wait_min: int = 30               # wait this long per batch request in one run, then continue next run
+    watch_downloads: bool = False              # pick up Seller Central downloads from a folder
+    watch_folder: str = ""                     # default: the Downloads folder of this Windows user
+    spapi_region: str = ""                     # na | eu | fe (empty = Amazon connection off)
+    spapi_marketplace_id: str = ""             # the store the reports are for
     request_timeout_s: float = 600.0
 
     @property
@@ -112,6 +118,10 @@ class Settings:
         return self.root / "config" / "store_overrides.yaml"
 
     @property
+    def watch_dir(self) -> Path:
+        return Path(self.watch_folder).expanduser() if self.watch_folder else Path.home() / "Downloads"
+
+    @property
     def llm_enabled(self) -> bool:
         return bool(self.api_key)
 
@@ -122,7 +132,8 @@ class Settings:
 
 UI_SETTING_KEYS = ("model_fast", "model_main", "model_strong", "budget_total_usd", "budget_daily_usd",
                    "share_keyword_text", "strong_review", "auto_seeds", "auto_approve", "auto_retry",
-                   "auto_run_on_files")
+                   "auto_run_on_files", "batch_mode", "watch_downloads", "watch_folder", "spapi_region",
+                   "spapi_marketplace_id")
 
 
 def ui_settings_path(data_dir: Path) -> Path:
@@ -163,6 +174,21 @@ def validate_ui_settings(values: dict) -> dict:
             if f > HARD_CEILING_USD:
                 raise ConfigError(f"The limit can't be more than ${HARD_CEILING_USD:.0f}.")
             out[k] = round(f, 2)
+        elif k == "batch_mode":
+            if str(v) not in ("off", "overnight", "always"):
+                raise ConfigError("Half-price mode must be off, overnight or always.")
+            out[k] = str(v)
+        elif k == "spapi_region":
+            if str(v) not in ("", "na", "eu", "fe"):
+                raise ConfigError("Amazon region must be na, eu or fe.")
+            out[k] = str(v)
+        elif k == "spapi_marketplace_id":
+            out[k] = str(v or "").strip()
+        elif k == "watch_folder":
+            p = str(v or "").strip()
+            if p and not Path(p).expanduser().is_dir():
+                raise ConfigError(f"Folder not found: {p}")
+            out[k] = p
         else:
             out[k] = bool(v)
     from .llm import pricing
@@ -234,6 +260,9 @@ def load_settings(root: Path | None = None, env_file: Path | None = None, **over
         auto_approve=_env_bool("AGENT_AUTO_APPROVE", False),
         auto_retry=_env_bool("AGENT_AUTO_RETRY", False),
         auto_run_on_files=_env_bool("AGENT_AUTO_RUN_ON_FILES", False),
+        batch_mode=(_env("AGENT_BATCH_MODE") or "off"),
+        spapi_region=_env("SPAPI_REGION").lower(),
+        spapi_marketplace_id=_env("SPAPI_MARKETPLACE_ID"),
     )
     values.update(validate_ui_settings(_read_ui_settings(data_dir)))
     values.update(overrides)

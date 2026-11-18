@@ -35,6 +35,37 @@ class FakeTransport:
         return LLMResponse(text=json.dumps(answer), usage={"input_tokens": 1000, "output_tokens": 400},
                            stop_reason="end_turn", model=request["model"])
 
+    # ---- half-price batch mode: answers after `batch_polls` checks
+    batch_polls = 2
+
+    def submit_batch(self, request: dict, custom_id: str) -> str:
+        if self.crash_after is not None and len(self.calls) >= self.crash_after:
+            raise SimulatedPowerCut()
+        self.batches = getattr(self, "batches", {})
+        bid = f"msgbatch_{len(self.batches) + 1}"
+        self.batches[bid] = {"request": request, "polls": 0, "purpose": self._purpose_of(request)}
+        return bid
+
+    def poll_batch(self, batch_id: str, custom_id: str):
+        b = self.batches[batch_id]
+        b["polls"] += 1
+        if b["polls"] < self.batch_polls:
+            return None
+        return "succeeded", self(b["request"], b["purpose"])
+
+    @staticmethod
+    def _purpose_of(request: dict) -> str:
+        sysmsg = request["system"][0]["text"]
+        for key, purpose in (("judge how well Amazon search terms", "judge_relevance"),
+                             ("Group Amazon search terms", "cluster_intents"),
+                             ("You are fixing one draft", "repair_listing_main"),
+                             ("You write Amazon product listings", "write_listings"),
+                             ("careful reviewer", "review_listings"), ("seed search terms", "propose_seeds"),
+                             ("Reply with the word ok", "doctor_ping"), ("product card", "extract_card")):
+            if key in sysmsg:
+                return purpose
+        return "doctor_ping"
+
     def count(self, purpose_prefix: str) -> int:
         return sum(1 for p, _ in self.calls if p.startswith(purpose_prefix))
 

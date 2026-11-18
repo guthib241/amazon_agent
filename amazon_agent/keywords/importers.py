@@ -25,7 +25,7 @@ TERM_HEADERS = {
 }
 SFR_HINTS = ("search frequency rank", "frequency rank", "häufigkeitsrang", "rang de fréquence", "rango de frecuencia",
              "classifica frequenza", "検索頻度ランク")
-VOLUME_HINTS = ("search volume", "suchvolumen", "volume de recherche", "volumen de búsqueda", "volume di ricerca",
+VOLUME_HINTS = ("search volume", "search query volume", "suchvolumen", "volume de recherche", "volumen de búsqueda", "volume di ricerca",
                 "volume de pesquisa", "zoekvolume", "検索ボリューム")
 BRAND_HINTS = ("brand", "marke", "marque", "marca", "merk", "ブランド")
 
@@ -41,6 +41,7 @@ class KeywordRow:
     sfr: int | None = None
     brands: list[str] = field(default_factory=list)
     asins: list[str] = field(default_factory=list)
+    extra: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -54,6 +55,7 @@ class MergedKeyword:
     brands: set[str] = field(default_factory=set)
     asins: set[str] = field(default_factory=set)
     files: set[str] = field(default_factory=set)
+    extra: dict = field(default_factory=dict)
 
 
 def _decode(data: bytes) -> str:
@@ -118,6 +120,66 @@ def _volume_priority(header: str) -> int:
     return 9
 
 
+def _to_pct(value: str) -> float | None:
+    v = (value or "").strip().replace("%", "").replace("\u00a0", "").replace(" ", "")
+    if not v or v in ("-", "n/a", "na", "--"):
+        return None
+    if v.count(",") == 1 and "." not in v:
+        v = v.replace(",", ".")
+    try:
+        return float(v.replace(",", ""))
+    except ValueError:
+        return None
+
+
+# Extra numbers kept on this PC for scoring (never sent to the AI model, concern C15).
+# Each rule: (key, words that must all be in the column name, words that must not be).
+_METRIC_RULES = [
+    ("imp_total", ("impressions", "total"), ()),
+    ("imp_mine", ("impressions",), ("total", "share", "%")),
+    ("imp_share", ("impressions", "share"), ()),
+    ("clicks_total", ("clicks", "total"), ()),
+    ("clicks_mine", ("clicks",), ("total", "share", "%", "rate", "price", "shipping")),
+    ("clicks_share", ("clicks", "share"), ()),
+    ("purch_total", ("purchases", "total"), ()),
+    ("purch_mine", ("purchases",), ("total", "share", "%", "rate", "price", "shipping")),
+    ("purch_share", ("purchases", "share"), ()),
+    ("growth_pct", ("growth",), ()),
+    ("conversion_pct", ("conversion rate",), ()),
+]
+
+
+def _metric_columns(hnorm: list[str]) -> dict[str, int]:
+    cols: dict[str, int] = {}
+    for key, need, avoid in _METRIC_RULES:
+        for i, h in enumerate(hnorm):
+            if all(w in h for w in need) and not any(w in h for w in avoid) and key not in cols:
+                cols[key] = i
+    return cols
+
+
+def _guess_term_column(rows: list[list[str]]) -> tuple[int, int] | None:
+    """No known keyword header: pick the column that looks most like search terms (mostly letters,
+    1-8 words). Returns (header_row_index, column) or None."""
+    sample = [r for r in rows[:200] if any(c.strip() for c in r)]
+    if len(sample) < 3:
+        return None
+    width = max(len(r) for r in sample)
+    best, best_score = None, 0.0
+    for col in range(width):
+        vals = [r[col].strip() for r in sample[1:] if col < len(r) and r[col].strip()]
+        if not vals:
+            continue
+        good = sum(1 for v in vals if re.search(r"[^\W\d_]", v) and 1 <= len(v.split()) <= 8 and not find_asins(v)
+                   and len(v) <= 80)
+        score = good / len(sample[1:])
+        if score > best_score:
+            best, best_score = col, score
+    if best is None or best_score < 0.6:
+        return None
+    return 0, best
+
+
 def parse_file(path: Path, source_hint: str = "other") -> tuple[list[KeywordRow], set[str]]:
     """Return keyword rows and brand names seen in the file (from Top Search Terms brand columns)."""
     rows = _read_rows(path)
@@ -130,30 +192,39 @@ def parse_file(path: Path, source_hint: str = "other") -> tuple[list[KeywordRow]
     brands_seen: set[str] = set()
 
     if header_idx is None:
-        # Plain list: one keyword per line (first column).
-        for row in rows:
-            if row and row[0].strip():
-                term = row[0].strip()
-                n = norm_keyword(term)
-                if n and not find_asins(term):
-                    out.append(KeywordRow(term=term, norm=n, source=source_hint if source_hint != "tst" else "other",
-                                          file=path.name))
-        return out, brands_seen
+        single = all(len([c for c in r if c.strip()]) <= 1 for r in rows[:50])
+        guess = None if single else _guess_term_column(rows)
+        if guess is None:
+            # Plain list: one keyword per line (first column).
+            for row in rows:
+                if row and row[0].strip():
+                    term = row[0].strip()
+                    n = norm_keyword(term)
+                    if n and not find_asins(term) and re.search(r"[^\W\d_]", n):
+                        out.append(KeywordRow(term=term, norm=n, source=source_hint if source_hint != "tst" else "other",
+                                              file=path.name))
+            return out, brands_seen
+        header_idx, term_col = guess
+    else:
+        term_col = next(i for i, h in enumerate(rows[header_idx]) if _is_term_header(h))
 
     header = rows[header_idx]
     hnorm = [norm_text(h) for h in header]
-    term_col = next(i for i, h in enumerate(header) if _is_term_header(h))
     sfr_col = next((i for i, h in enumerate(hnorm) if any(x in h for x in SFR_HINTS)), None)
     vol_cols = [i for i, h in enumerate(hnorm)
                 if any(x in h for x in VOLUME_HINTS) and "growth" not in h and "%" not in h and "wachstum" not in h]
     vol_col = min(vol_cols, key=lambda i: _volume_priority(header[i])) if vol_cols else None
     brand_cols = [i for i, h in enumerate(hnorm) if any(x in h for x in BRAND_HINTS)]
-    asin_cols = [i for i, h in enumerate(hnorm) if "asin" in h]
-    source = "tst" if sfr_col is not None else ("poe" if vol_col is not None else source_hint)
+    asin_cols = [i for i, h in enumerate(hnorm) if "asin" in h and "share" not in h and "count" not in h]
+    click_share_cols = [i for i, h in enumerate(hnorm) if "click share" in h and ("#" in h or "product" in h)]
+    conv_share_cols = [i for i, h in enumerate(hnorm) if "conversion share" in h]
+    metric_cols = _metric_columns(hnorm)
+    is_sqp = "imp_total" in metric_cols or any("search query volume" in h for h in hnorm)
+    source = "sqp" if is_sqp else "tst" if sfr_col is not None else ("poe" if vol_col is not None else source_hint)
     window = ""
     if vol_col is not None:
         m = re.search(r"(\d+)\s*(day|tag|jour|día|giorn|日)", hnorm[vol_col])
-        window = f"{m.group(1)}d" if m else header[vol_col]
+        window = f"{m.group(1)}d" if m else ("sqp" if is_sqp else header[vol_col])
 
     for row in rows[header_idx + 1:]:
         if len(row) <= term_col:
@@ -162,17 +233,31 @@ def parse_file(path: Path, source_hint: str = "other") -> tuple[list[KeywordRow]
         if not term or _is_term_header(term):
             continue
         n = norm_keyword(term)
-        if not n or find_asins(term) or len(n.split()) > 12 or not re.search(r"\w", n):
+        if not n or find_asins(term) or len(n.split()) > 12 or not re.search(r"[^\W\d_]", n):
             continue
         brands = [row[i].strip() for i in brand_cols if i < len(row) and row[i].strip()]
-        asins = [row[i].strip() for i in asin_cols if i < len(row) and row[i].strip()]
+        asins = [row[i].strip() for i in asin_cols if i < len(row) and row[i].strip() and find_asins(row[i])]
         brands_seen.update(b for b in brands if b not in ("-", "N/A"))
+        extra: dict = {}
+        shares = [_to_pct(row[i]) for i in click_share_cols if i < len(row)]
+        shares = [x for x in shares if x is not None]
+        if shares:
+            extra["top3_click_share"] = round(sum(shares), 2)
+        convs = [_to_pct(row[i]) for i in conv_share_cols if i < len(row)]
+        convs = [x for x in convs if x is not None]
+        if convs:
+            extra["top3_conversion_share"] = round(sum(convs), 2)
+        for key, i in metric_cols.items():
+            if i < len(row):
+                val = _to_pct(row[i]) if key.endswith(("_share", "_pct")) else _to_int(row[i])
+                if val is not None:
+                    extra[key] = val
         out.append(KeywordRow(
             term=term, norm=n, source=source, file=path.name,
             volume=_to_int(row[vol_col]) if vol_col is not None and vol_col < len(row) else None,
             volume_window=window,
             sfr=_to_int(row[sfr_col]) if sfr_col is not None and sfr_col < len(row) else None,
-            brands=brands, asins=asins,
+            brands=brands, asins=asins, extra=extra,
         ))
     return out, brands_seen
 
@@ -191,7 +276,7 @@ def import_all(raw_dir: Path) -> tuple[list[MergedKeyword], set[str], list[dict]
     brands: set[str] = set()
     files_info = []
     for path in raw_files(raw_dir):
-        hint = {"poe": "poe", "top_search_terms": "tst"}.get(path.parent.name.lower(), "other")
+        hint = {"poe": "poe", "top_search_terms": "tst", "sqp": "sqp"}.get(path.parent.name.lower(), "other")
         try:
             rows, seen = parse_file(path, hint)
         except Exception as exc:  # a broken file must not stop the others
@@ -206,10 +291,16 @@ def import_all(raw_dir: Path) -> tuple[list[MergedKeyword], set[str], list[dict]
                 m = merged[r.norm] = MergedKeyword(norm=r.norm, term=r.term)
             m.sources.add(r.source)
             m.files.add(r.file)
-            if r.volume is not None and (m.volume is None or r.volume > m.volume):
+            if r.source == "sqp":
+                # Weekly real search counts: kept apart from POE's 90/360-day volumes (different scales).
+                if r.volume is not None:
+                    m.extra["sqp_volume"] = max(r.volume, m.extra.get("sqp_volume", 0))
+            elif r.volume is not None and (m.volume is None or r.volume > m.volume):
                 m.volume, m.volume_window = r.volume, r.volume_window
             if r.sfr is not None and (m.sfr is None or r.sfr < m.sfr):
                 m.sfr = r.sfr
             m.brands.update(r.brands)
             m.asins.update(r.asins)
+            for k, v in r.extra.items():
+                m.extra.setdefault(k, v)
     return sorted(merged.values(), key=lambda k: k.norm), brands, files_info

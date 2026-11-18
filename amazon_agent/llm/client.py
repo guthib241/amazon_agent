@@ -92,9 +92,44 @@ class AnthropicTransport:
             raise _TransportNoAnswer(str(exc)) from exc
         except a.APIStatusError as exc:
             raise _classify_status_error(a, exc) from exc
-        text = "".join(getattr(b, "text", "") for b in resp.content if getattr(b, "type", "") == "text")
-        usage = resp.usage.model_dump() if hasattr(resp.usage, "model_dump") else dict(resp.usage)
-        return LLMResponse(text=text, usage=usage, stop_reason=str(resp.stop_reason), model=str(resp.model))
+        return _to_response(resp)
+
+    # ---- half-price batch requests (Message Batches API)
+    def submit_batch(self, request: dict, custom_id: str) -> str:
+        a = self._anthropic
+        try:
+            batch = self._client.messages.batches.create(requests=[{"custom_id": custom_id, "params": request}])
+        except (a.APITimeoutError, a.APIConnectionError) as exc:
+            raise _TransportNoAnswer(str(exc)) from exc
+        except a.APIStatusError as exc:
+            raise _classify_status_error(a, exc) from exc
+        return batch.id
+
+    def poll_batch(self, batch_id: str, custom_id: str):
+        """None while processing; otherwise (kind, LLMResponse | message)."""
+        a = self._anthropic
+        try:
+            batch = self._client.messages.batches.retrieve(batch_id)
+            if batch.processing_status != "ended":
+                return None
+            for item in self._client.messages.batches.results(batch_id):
+                if item.custom_id != custom_id:
+                    continue
+                res = item.result
+                if res.type == "succeeded":
+                    return "succeeded", _to_response(res.message)
+                return res.type, str(getattr(res, "error", "") or res.type)
+            return "missing", "no result for this request"
+        except (a.APITimeoutError, a.APIConnectionError) as exc:
+            raise _TransportNoAnswer(str(exc)) from exc
+        except a.APIStatusError as exc:
+            raise _classify_status_error(a, exc) from exc
+
+
+def _to_response(resp) -> LLMResponse:
+    text = "".join(getattr(b, "text", "") for b in resp.content if getattr(b, "type", "") == "text")
+    usage = resp.usage.model_dump() if hasattr(resp.usage, "model_dump") else dict(resp.usage)
+    return LLMResponse(text=text, usage=usage, stop_reason=str(resp.stop_reason), model=str(resp.model))
 
 
 def _classify_status_error(a, exc) -> _TransportStatusError:
@@ -150,6 +185,9 @@ class LLM:
         self._structured_ok: dict[str, bool] = {}
         self._warned_80 = False
         self.blocked_reason = ""   # set after a fatal error (bad key, no credit): no more calls this run
+        self.use_batch = False     # half-price batch requests (set by the runner for overnight runs)
+        self._batch_ok = True
+        self.batch_poll_s = 20.0
         self.cache_dir = Path(settings.cache_dir) / "llm"
         for m in (settings.model_fast, settings.model_main, settings.model_strong):
             if m:
@@ -256,6 +294,12 @@ class LLM:
 
     def _call_with_retries(self, *, model, system, user, schema, max_tokens, effort, purpose, product, step, cache_key) -> LLMResponse:
         transport = self._get_transport()
+        if self.use_batch and self._batch_ok and hasattr(transport, "submit_batch"):
+            resp = self._call_batch(transport=transport, model=model, system=system, user=user, schema=schema,
+                                    max_tokens=max_tokens, effort=effort, purpose=purpose, product=product,
+                                    step=step, cache_key=cache_key)
+            if resp is not None:
+                return resp
         delays = [5, 30, 120]
         attempt = 0
         while True:
@@ -317,6 +361,74 @@ class LLM:
                      f"(try {attempt + 1} of {len(delays) + 1})", str(err))
             log.warning("%s; retry %d in %ss", err, attempt, wait)
             self._sleep(wait)
+
+    def _call_batch(self, *, transport, model, system, user, schema, max_tokens, effort, purpose, product, step,
+                    cache_key) -> LLMResponse | None:
+        """Half price, slower. The request id is saved before waiting, so after a restart the same answer is
+        collected instead of paying twice. Returns None to fall back to a normal request."""
+        act = activity.current()
+        pend_path = self.cache_dir / "pending" / f"{cache_key}.json"
+        custom_id = cache_key[:64]
+        pend = read_json(pend_path, None)
+        if pend is None:
+            structured = self._structured_ok.get(model, True)
+            request = self._build_request(model, system, user, schema, max_tokens, effort, structured)
+            prompt_est = pricing.estimate_prompt_tokens(system, request["messages"][0]["content"], json.dumps(schema))
+            worst = pricing.worst_case_cost(model, prompt_est, max_tokens) * pricing.BATCH_DISCOUNT
+            call_id = self.ledger.reserve_llm(
+                model=model, worst_usd=worst, budget_total=self.settings.budget_total_usd,
+                budget_daily=self.settings.budget_daily_usd, product=product, step=step,
+                purpose=purpose, cache_key=cache_key)
+            try:
+                batch_id = transport.submit_batch(request, custom_id)
+            except _TransportNoAnswer as exc:
+                self.ledger.settle_llm(call_id, status="unknown_charge", cost_usd=worst, note=f"batch submit: {exc}")
+                raise LLMTemporaryError(f"{purpose}: couldn't reach the AI service ({exc}).") from exc
+            except _TransportStatusError as exc:
+                self.ledger.settle_llm(call_id, status="failed_no_charge", note=f"batch {exc.kind}: {exc}")
+                if exc.kind in ("fatal", "out_of_credit"):
+                    self.blocked_reason = f"AI service refused the request: {exc}"
+                    raise LLMFatalError(self.blocked_reason) from exc
+                if exc.kind == "temporary":
+                    raise LLMTemporaryError(f"{purpose}: AI service busy ({exc}).") from exc
+                self._batch_ok = False
+                act.warn("Half-price mode isn't available for this request, so it was sent normally", str(exc))
+                return None
+            pend = {"batch_id": batch_id, "call_id": call_id, "model": model, "worst": worst}
+            atomic_write_json(pend_path, pend)
+            act.emit("ai_start", f"Sent {activity.model_name(model)} a half-price request to "
+                                 f"{activity.purpose_text(purpose)}",
+                     detail="Half-price answers can take from minutes to hours. Progress is saved.")
+        else:
+            act.info(f"Checking on a half-price request sent earlier ({activity.purpose_text(purpose)})")
+        deadline = time.monotonic() + 60 * self.settings.batch_max_wait_min
+        while True:
+            try:
+                res = transport.poll_batch(pend["batch_id"], custom_id)
+            except (_TransportNoAnswer, _TransportStatusError) as exc:
+                if isinstance(exc, _TransportStatusError) and exc.kind in ("fatal", "out_of_credit"):
+                    raise LLMFatalError(f"AI service refused the request: {exc}") from exc
+                res = None
+            if res is None:
+                if time.monotonic() >= deadline:
+                    raise LLMTemporaryError(f"{purpose}: the half-price request is still being processed. "
+                                            "The next run collects the answer at no extra cost.")
+                self._sleep(self.batch_poll_s)
+                continue
+            kind, payload = res
+            if kind == "succeeded":
+                cost = pricing.actual_cost(model, payload.usage) * pricing.BATCH_DISCOUNT
+                self.ledger.settle_llm(pend["call_id"], status="done", cost_usd=cost, usage=payload.usage,
+                                       note="batch (half price)")
+                pend_path.unlink(missing_ok=True)
+                act.emit("ai_done", f"{activity.model_name(model)} answered the half-price request",
+                         detail=f"{int(payload.usage.get('output_tokens') or 0):,} tokens out", cost_usd=cost)
+                self._maybe_warn_budget()
+                return payload
+            self.ledger.settle_llm(pend["call_id"], status="failed_no_charge", note=f"batch {kind}: {payload}")
+            pend_path.unlink(missing_ok=True)
+            act.warn(f"A half-price request ended without an answer ({kind}), so it was sent normally", str(payload))
+            return None
 
     def _maybe_warn_budget(self) -> None:
         spent = self.ledger.committed_total()

@@ -84,3 +84,33 @@ def mask(key: str) -> str:
     if not key:
         return ""
     return f"{key[:7]}…{key[-4:]}" if len(key) > 12 else "…"
+
+
+# ---- other secrets (Amazon SP-API keys), same secure store
+def get_secret(name: str) -> str:
+    kr = _keyring()
+    if kr is None:
+        import os
+
+        return os.environ.get(name.upper(), "").strip()
+    try:
+        return (kr.get_password(SERVICE, name) or "").strip()
+    except Exception:
+        return ""
+
+
+def set_secret(name: str, value: str) -> None:
+    kr = _keyring()
+    if kr is None:
+        raise KeyStoreUnavailable("No secure key store on this computer. Put the Amazon keys in the .env file instead.")
+    kr.set_password(SERVICE, name, value)
+
+
+def delete_secret(name: str) -> None:
+    kr = _keyring()
+    if kr is None:
+        return
+    try:
+        kr.delete_password(SERVICE, name)
+    except Exception:
+        pass

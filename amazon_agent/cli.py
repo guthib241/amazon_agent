@@ -93,7 +93,10 @@ def cmd_run(args):
     if not args.no_sandbox:
         from . import sandbox
 
-        sandbox.install(data_dir=settings.data_dir)
+        from .spapi import load_credentials, sandbox_hosts
+
+        extra = sandbox_hosts(settings.spapi_region) if load_credentials(settings.spapi_region) else set()
+        sandbox.install(data_dir=settings.data_dir, extra_hosts=extra)
     products = None
     if args.product:
         products = [_product_arg(settings, args.product)]
@@ -188,6 +191,15 @@ def cmd_overlap(args):
     for w in warnings or ["No conflicts between your products."]:
         print(w)
     print(f"Report: {path}")
+
+
+def cmd_export(args):
+    from .listing.approve import export_approved
+
+    settings, _, _ = _setup(args)
+    out = settings.reports_dir / "approved_listings.csv"
+    n = export_approved(settings.products_dir, list_products(settings), out)
+    print(f"{n} approved listing(s) written to {out}")
 
 
 def cmd_pause(args):
@@ -312,6 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("overlap", help="check your products don't compete for the same keywords").set_defaults(func=cmd_overlap)
     sub.add_parser("budget", help="AI spending details").set_defaults(func=cmd_budget)
+    sub.add_parser("export", help="spreadsheet of all approved listings").set_defaults(func=cmd_export)
     sub.add_parser("pause", help="stop all work at the next safe point").set_defaults(func=cmd_pause)
     sub.add_parser("resume", help="allow work again after pause").set_defaults(func=cmd_resume)
     sub.add_parser("list", help="list products").set_defaults(func=cmd_list)

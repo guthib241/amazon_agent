@@ -26,5 +26,7 @@ This project builds `amazon_agent`, a keyword research and listing optimisation 
 ## Tech defaults
 
 - Python 3.11+
-- Keep raw inputs in `data/raw/`, processed outputs in `data/processed/`.
+- One folder per product: `data/products/<slug>/` with `product_card.yaml`, `raw/` (git-ignored), `processed/`, `drafts/`, `log/`. The listing writer may use only facts from the product card.
+- Titles are brand-first: keyword space = store title limit − brand length − 1. Never put the brand (or any brand) in backend search terms.
+- No ads features for now; keyword data comes from Amazon's Product Opportunity Explorer and Brand Analytics downloads, not Helium 10.
 - Log every listing version with date and the metrics that followed, so the launch becomes its own case study.

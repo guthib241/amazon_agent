@@ -1,0 +1,33 @@
+# Product card: one per product. Copy to data/products/<product_slug>/product_card.yaml
+# The listing writer may use ONLY the facts written here. Leave a field empty rather than guess.
+
+brand: ""                 # exactly as registered in Brand Registry; always placed first in the title
+product_name: ""          # your internal name for this product
+store: ""                 # e.g. amazon.com, amazon.co.uk (decides title limit, byte limit, language)
+language: ""              # listing language for that store
+
+what_it_is: ""            # plain description, e.g. "insulated stainless steel water bottle"
+category: ""              # Amazon category / product type if known
+
+key_features:             # one fact per line, most important first
+  - ""
+material: ""
+size_or_capacity: ""
+colour_or_variants: []
+pack_count: ""
+whats_in_the_box: []
+
+who_it_is_for: []         # audiences, e.g. "hikers", "kids 6+"
+used_for: []              # uses / activities
+used_where: []            # places, e.g. "office", "car"
+season_or_occasion: []    # e.g. "summer", "gift"
+works_with: []            # compatible / companion products (only if true)
+
+claims_with_proof:        # only claims you can back with documents (tests, certificates)
+  - claim: ""
+    proof: ""             # what document proves it
+
+do_not_say: []            # words or claims you never want in the listing
+
+seed_words: []            # starting words for keyword research (agent proposes, you confirm)
+competitor_asins: []      # optional: closest competitors, for filtering Top Search Terms by ASIN

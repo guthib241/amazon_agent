@@ -8,6 +8,7 @@ credentials*.json
 # data (may contain account or licensed tool data)
 data/raw/
 data/processed/
+data/products/*/raw/
 
 # python
 __pycache__/

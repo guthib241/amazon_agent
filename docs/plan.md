@@ -1,53 +1,61 @@
 # Build plan
 
-## Phase 1: keyword research (no Amazon connection)
+*Updated 18 Nov 2026. Decisions locked in:*
+1. **Multiple products.** One engine; each product has its own product card and folder.
+2. **Brand-first titles.** Title = brand + the best keywords that fit.
+3. **No ads for now.** Ad planning is parked and kept ready for later.
+4. **No Helium 10.** Its useful tier needs the ~$300/month Diamond plan, so keyword data comes from Amazon's free Brand Registry tools instead.
 
-Inputs, all collected by hand and dropped into `data/raw/`:
-- Brand Analytics: Top Search Terms and Search Query Performance (download from Seller Central)
-- Helium 10 free plan: Cerebro (reverse ASIN) and Magnet (seed keyword)
-- SellerApp free keyword tool
-- AMZScout 7-day free trial (optional fourth source)
-- Manual Amazon autocomplete notes (typed by hand, never scraped)
-- Competitor review notes (customer words, complaints, use-cases)
+## How the agent works (one loop per product)
 
-Agent steps:
-1. Parse each tool's export format.
-2. Normalise search volumes (each tool estimates differently; use ranks or z-scores, not raw numbers).
-3. Merge and dedupe (case, plurals, spacing).
-4. Score: volume, competition, relevance to the product, number of sources agreeing.
-5. Flag keywords that only one tool shows, and keywords where the tools disagree a lot.
-6. Cluster by COSMO-style intent: function, event/activity, audience, location, season, body part, complementary product.
-7. Output a ranked list and the clusters.
+1. **Product card** (seller writes once per product): brand, product name, target store, what it is, features, material, size, who it's for, uses, what's in the box, claims with proof. Template: `data/templates/product_card.yaml`. The writer may use **only** facts from this card.
+2. **Seed words:** the agent proposes seed words from the card, and the seller confirms them.
+3. **Keyword data** (seller downloads by hand into `data/products/<product>/raw/`; manual downloads are allowed, bots are not):
+   - Product Opportunity Explorer: niche search-terms table (search volume, growth, click share).
+   - Brand Analytics Top Search Terms: search frequency rank plus top-3 clicked products, filtered by seed word, category or competitor ASIN.
+   - Search Query Performance, once the product is live and getting impressions.
+   - Manual notes: autocomplete typed by hand, words from competitor reviews.
+4. **Keyword brain:** merge and dedupe; score relevance to the product card, volume (POE volume or Top Search Terms rank), competition, and how many sources agree; group by COSMO-style intent (use, audience, place, season, companion products). Then give each keyword a job:
+   - title keyword
+   - Item Highlights
+   - bullet themes
+   - backend terms
+   - 1–3 long-tail badge-target queries
+5. **Listing writer:** 3 variants, each led by a different intent group.
+   - **Title** = `[Brand] + keywords`. Keyword space = store title limit − brand length − 1.
+   - **Item Highlights:** the next group of keywords (125 chars).
+   - **Bullets:** five, each answering one buying question.
+   - **Backend terms:** the remaining keywords, **without the brand** (Amazon bans brand names, including your own, in search terms), within the store's byte limit.
+6. **Rule checker:** store limits, byte counts, banned characters and words, the no-word-more-than-twice rule (counting brand words), no brands in backend, a claims blocklist, no badge-style text, no text aimed at AI assistants. Fails go back to the writer.
+7. **Approval:** the seller sees the 3 variants with reasons, picks one or edits, and pastes it into Seller Central (API publishing comes later).
+8. **Cross-product check:** warns if two of the seller's own products lead with the same main keyword, so they don't compete with each other.
+9. **Weekly scorecard** (after launch): per target query, purchase share (SQP), rating, returns, stock cover, price against the recorded competitors, and the manual badge and visibility checks. It flags the weakest input and suggests one change at a time. Every listing version and its results are logged.
 
-## Phase 2: listing drafts
+## Launch without ads
 
-1. Title: Brand + core product noun + one differentiator + size/count, ≤ 75 chars.
-2. Item Highlights: material, use-case and audience, ≤ 125 chars.
-3. Five bullets, each answering one buying question (who, for what, where, compatible with, size, care).
-4. Backend terms: synonyms, misspellings, transliterations, within the byte limit.
-5. Validator (see `compliance_rules.md`) must pass before anything is shown as final.
-6. Produce 3 variants that differ in which intent cluster leads.
+- Tools: Vine (plan on about 60% of units turning into reviews), a genuine coupon, the right price, a strong listing, and the seller's own outside audience.
+- Expect a slower start than launches that use ads (research 05). Long-tail target queries matter even more.
+- On launch day, check by hand (logged out, incognito, look only) that the product shows up for each target query.
+- The ad plan stays parked. Before turning it on later, check Ads API eligibility (concern C1 in `amazon_policies_index.md`).
 
-## Phase 2b: Amazon's Choice targets (see research 04)
+## Build phases
 
-1. Agent ranks 1–3 badge-target queries: exact relevance, moderate volume, weak current holder.
-2. Seller checks each query by hand (logged out, incognito, only looking) and fills `data/templates/badge_watch.csv`.
-3. Agent scores the inputs per query: relevance (phrase in title/Highlights), purchase share (SQP), rating, return rate (FBA returns report), price vs the recorded competitor set, days of stock cover (FBA inventory). It flags the weakest input.
-4. KPI is purchase share on the target queries, not the badge itself.
+| Phase | What happens | Touches Amazon? |
+|---|---|---|
+| 0. Setup (seller) | Product cards, seed words confirmed, POE + Top Search Terms downloads; register as an SP-API private developer (about 1–2 weeks); ask Seller Support in writing about compliance | Downloads by hand only |
+| 1. Offline brain | Keyword brain + listing writer + rule checker + cross-product check, running from files on the seller's server | No |
+| 2. Manual launch | Seller pastes the approved listing, enrols in Vine, sets a coupon, does the launch-day visibility check, fills `badge_watch.csv` weekly | Seller only |
+| 3. Read-only API | SP-API: Top Search Terms, SQP, Search Catalog Performance, returns, inventory, Product Type Definitions (per-store limits). Weekly scorecard fills itself. | Yes, read-only |
+| 4. Write with approval | Listings Items API (publish after approval), Solicitations API (Amazon's standard review request) | Yes, approved writes only |
+| 5. Tuning loop | One change at a time; Manage Your Experiments when eligible (seller runs it); later more queries, products or stores; ads when wanted | Yes |
 
-## Phase 3: manual launch check
+## Folder layout per product
 
-- Seller updates the listing by hand, waits a day or two, and checks placement for the top keywords (logged out, incognito, only looking).
-- Seller pastes results back; agent logs them.
-
-## Phase 4: SP-API (later)
-
-- Register as a private developer for the seller's own account.
-- Read: Search Query Performance, Search Catalog Performance, Top Search Terms, Market Basket.
-- Write (with human approval): Listings Items API, A+ Content API.
-- Ads API (separate registration): pull the search term report from a Sponsored Products auto campaign.
-
-## Phase 5: tuning loop
-
-- Weekly: pull SQP and the ad search terms, move converting queries into the listing.
-- When the ASIN qualifies for traffic: one Manage Your Experiments test at a time (main image first, then title), 8–10 weeks each, run by the seller.
+```
+data/products/<product_slug>/
+├── product_card.yaml        facts, brand, store (seller writes)
+├── raw/                     POE + Top Search Terms downloads, notes (ignored by git)
+├── processed/               merged + scored keywords, clusters
+├── drafts/                  3 listing variants + rule-check report
+└── log/                     approved versions and the weekly scorecard
+```

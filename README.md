@@ -8,20 +8,26 @@ A rule-compliant agent that finds the best keywords for an Amazon product, draft
 2. **Write the listing**: title (75 chars), Item Highlights (125 chars), bullets, backend search terms, attributes.
 3. **Test and tune**: a human runs A/B tests in Manage Your Experiments, the agent reads the results and proposes the next round. Later, read Brand Analytics through SP-API.
 
-## Not decided yet
+## Decisions
 
-- Seller's country and target marketplace(s): **not given**. The agent must take the marketplace as a setting and never assume one.
-- Product: not given yet.
+- **Multiple products:** one engine; each product has its own product card (`data/templates/product_card.yaml`) and folder under `data/products/`.
+- **Brand-first titles:** title = brand + the best keywords that fit the store's limit. The brand is never in backend search terms.
+- **No ads for now:** ad planning is parked.
+- **Keyword data:** Amazon's free Brand Registry tools (Product Opportunity Explorer, Brand Analytics Top Search Terms, later Search Query Performance). No Helium 10 (its useful tier needs the ~$300/month Diamond plan).
+- **Store:** a setting per product; never assumed.
 
 ## Phases
 
+Full plan: `docs/plan.md`.
+
 | Phase | What happens | Touches Amazon? |
 |---|---|---|
-| 1. Keyword research | Exports from Helium 10 free, SellerApp free, AMZScout trial, Brand Analytics (manual download) go into `data/raw/`. Agent merges, normalises and scores them. | No |
-| 2. Listing drafts | Agent drafts 3 variants within Amazon's limits. A validator checks the length, bytes, banned words and repeats. | No |
-| 3. Manual check | Seller updates the listing by hand and checks search placement from a logged-out, incognito window. Only looking: no clicks, no purchases. | Seller only |
-| 4. SP-API | Private developer registration. Read Brand Analytics (Search Query Performance), push approved listing changes. | Yes, official API only |
-| 5. Tuning loop | Manage Your Experiments (manual), weekly SQP pulls, agent proposes changes, human approves. | Yes |
+| 0. Setup | Seller writes product cards and downloads keyword data by hand; registers as an SP-API private developer | Downloads by hand only |
+| 1. Offline brain | Keyword brain, listing writer, rule checker, cross-product check | No |
+| 2. Manual launch | Seller pastes the approved listing, Vine, coupon, launch-day visibility check | Seller only |
+| 3. Read-only API | Scorecard fills itself from SP-API reports | Yes, read-only |
+| 4. Write with approval | Publish approved listings, standard review requests | Yes, approved writes only |
+| 5. Tuning loop | One change at a time, A/B tests when eligible | Yes |
 
 ## Folder layout
 
@@ -43,7 +49,8 @@ amazon_agent/
 │   └── sources_all.md                        every link used so far
 └── data/
     ├── raw/               put tool exports here (ignored by git)
-    └── templates/         blank sheets the seller fills in by hand (e.g. badge_watch.csv)
+    ├── products/          one folder per product (card, downloads, drafts, log)
+    └── templates/         product_card.yaml, badge_watch.csv
 ```
 
 ## Status

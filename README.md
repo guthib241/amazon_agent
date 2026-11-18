@@ -38,6 +38,7 @@ amazon_agent/
 │   ├── 02_worldwide_marketplaces.md          research report 2
 │   ├── 03_country_neutral_round.md           research report 3
 │   ├── 04_amazons_choice.md                  research report 4 + badge plan
+│   ├── 05_seller_experiences.md              research report 5 (firsthand numbers)
 │   └── sources_all.md                        every link used so far
 └── data/
     ├── raw/               put tool exports here (ignored by git)
@@ -50,7 +51,8 @@ amazon_agent/
 - [x] Research 2: all 23 Amazon marketplaces worldwide (rules, APIs, compliance)
 - [x] Research 3: country-neutral rerun (seller experience, marketplace choice, methods, automation)
 - [x] Research 4: Amazon's Choice: how it is awarded, legitimate plan, badge_watch template
-- [ ] Gap: Reddit/Quora and non-English seller communities (not yet found with links)
+- [x] Research 5: firsthand seller stories with numbers (Amazon forums, independent forums)
+- [ ] Gap: Reddit is blocked in the research environment; non-English firsthand posts with numbers are scarce
 - [ ] Keyword merger and scorer
 - [ ] Listing draft generator and validator
 - [ ] SP-API integration

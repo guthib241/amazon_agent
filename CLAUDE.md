@@ -9,6 +9,7 @@ This project builds `amazon_agent`, a keyword research and listing optimisation 
 - `research/02_worldwide_marketplaces.md`: per-store rules for all 23 Amazon marketplaces.
 - `research/03_country_neutral_round.md`: methods, automation rules, SP-API roles.
 - `research/04_amazons_choice.md`: how Amazon's Choice is awarded and the badge-target plan.
+- `research/05_seller_experiences.md`: firsthand launch numbers and the lessons the agent should encode.
 
 ## Non-negotiables
 

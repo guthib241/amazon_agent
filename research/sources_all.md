@@ -320,3 +320,30 @@ Every link is inline in `research/03_country_neutral_round.md`, next to the clai
 - https://channelx.world/2020/03/amazon-trademark-usage-guidelines/ (no Amazon badges in product images)
 - https://myamazonguy.com/advertising/amazon-brand-usage-guidelines-for-ppc/
 - https://sellerengine.com/how-to-become-amazons-choice/
+
+## G. Research 5 sources (firsthand seller experiences)
+
+Not reachable from this research environment: Reddit (blocked; mirrors not used). Needing the seller's approval to open: https://sellercentral.amazon.com/seller-forums/discussions/t/676d3f8f-0665-4edf-93f5-76dcb2af0230 and https://www.sellerforum.de/forum/thread/66922-aktualisierungen-zur-verbesserung-ihrer-produkttitel-beginnen-am-27-juli-produkt/?pageNo=2
+
+### Firsthand (Amazon Seller Forums)
+- https://sellercentral-europe.amazon.com/seller-forums/discussions/t/2654f4e9d6b81091011cd4430a8a398b (UK launch: ~£3k sales, ~£2.2k ads)
+- https://sellercentral.amazon.ca/seller-forums/discussions/t/cc7b5a26-981b-416f-afc4-0e54cf9d4370 ($100 auto PPC → 4 orders)
+- https://sellercentral-europe.amazon.com/seller-forums/discussions/t/883e0ff7-630d-448c-b3d3-019aacd88b31 (2 sales in 3 weeks; not indexed)
+- https://sellercentral.amazon.com/seller-forums/discussions/t/302d4a79-dd05-49d2-8801-a0f45bf50ec8 (Vine 18/30; moderator: 60% normal)
+- https://sellercentral.amazon.com.mx/seller-forums/discussions/t/b0da83a6-a745-4875-9ce7-63c2e7835134 (Vine 10 units; weighted rating 3.7)
+- https://sellercentral.amazon.sg/seller-forums/discussions/t/1e351e4c002ae1ac626afff46e8107df (MYE 80% probability, slow to apply)
+- https://sellercentral.amazon.com/seller-forums/discussions/t/00a4626d-23ed-4c9d-842f-2b378312acac (multi-attribute MYE gives no per-element results)
+
+### Firsthand (independent)
+- https://Thefastlaneforum.com/community/goto/post?id=1025855 (launch diary; week-1 ACoS > 100%)
+- https://www.thefastlaneforum.com/community/goto/post?id=758559 (first product experience)
+- https://bowtiedamazon.substack.com/p/5-things-i-learned-from-our-recent (21 units/day; CPC 2.5× before reviews)
+
+### Vendor / secondary (labelled in the report)
+- https://merchantspring.io/resources/how-to-increase-sales-by-26-8-on-a-listing-for-free (58/42 inconclusive test)
+- https://www.helium10.com/blog/amazon-a-b-testing/
+- https://pk.linkedin.com/in/muhammad-imran190
+- https://tatap.jp/knowledge/increase-amazon-reviews/
+- https://www.ecomcrew.com/amazon-just-answered-the-big-questions-about-its-new-title-rules-heres-what-you-need-to-know/
+- https://www.marsunited.com/amazon-has-changed-the-rules-now-your-product-titles-can-only-be-this-long/
+- https://ohn.haendlerbund.de/recht/rechtsfragen/amazon-aendert-produkttitel-haendler-haften

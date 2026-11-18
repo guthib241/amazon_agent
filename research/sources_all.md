@@ -260,3 +260,63 @@ Titles cited without URLs: RevenueGeeks "7 Best Amazon Keyword Research Tools fo
 - https://aitoolpost.com/store-ops/best-ai-tools-for-amazon-international-marketplace-expansion/
 - https://sageseller.com/blog/amazon-sell-globally-program-how/
 - https://sellersumbrella.com/post/amazon-international-expansion (Germany-first anecdote)
+
+## E. Research 3 sources (country-neutral round)
+
+Every link is inline in `research/03_country_neutral_round.md`, next to the claim it supports, grouped by section (seller experience, marketplace choice, methods, COSMO/Rufus, automation, case studies).
+
+## F. Research 4 sources (Amazon's Choice)
+
+### Amazon official (Seller Forums: staff, policy text)
+- https://sellercentral.amazon.com/forums/t/all-amazons-choice-badges-disappeared/508298 (policy text: automatic, no application, appears/disappears without notice)
+- https://sellercentral.amazon.com/seller-forums/discussions/t/70eccc29-0108-4eab-a03e-4d2ebd1b4835 (badge overview: cannot pay or apply; third-party eligible)
+- https://sellercentral.amazon.ca/seller-forums/discussions/t/4e9e8948-91d0-4e2c-ac3c-999ed1004b54 (moderator: Seller Support can't control it)
+- https://sellercentral.amazon.com/seller-forums/discussions/t/85487508-69e4-4474-85ed-46a93935fe31 (staff: can't comment on why)
+- https://sellercentral-europe.amazon.com/seller-forums/discussions/t/e67ec48a-ddce-45c4-b595-4eac4e188c8f (bestseller for a term but no badge)
+- https://sellercentral.amazon.com/seller-forums/discussions/t/23a6493596e008c26813e36ac371a95c (Choice vs Best Seller badge display)
+- https://sellercentral.amazon.com/help/hub/reference/external/G202024200 (product detail page rules)
+- https://sellercentral.amazon.in/seller-forums/discussions/t/9a1e00b2-5a92-4a9e-9d48-016cd632a173 (badge-like "#1 Choice" image claims vs image policy)
+
+### Research (independent)
+- https://190researchblog.substack.com/p/badge (summary of Lill, Gallitz, Stich & Spann 2026)
+- https://econpapers.repec.org/RePEc:rco:dpaper:569 (CRC TRR 190 Discussion Paper No. 569)
+- https://ar5iv.labs.arxiv.org/html/2204.12552 (badge longevity and bias across platforms, 2021 data)
+- https://platformpapers.substack.com/p/one-badge-many-winners-the-spillover (platform endorsement spillovers, Marketing Science)
+- https://lbsresearch.london.edu/id/eprint/3728/1/Platform_Endorsement_SSRN.pdf
+- https://kgi.georgetown.edu/wp-content/uploads/2024/12/Joel-Waldfogel.pdf (Amazon self-preferencing, 22 domains)
+- https://themarkup.org/amazons-advantage (The Markup: Amazon brands ranked first)
+
+### News / history
+- https://www.cnbc.com/2019/08/12/senators-ask-amazon-ceo-jeff-bezos-to-explain-amazons-choice-badge.html
+- https://www.geekwire.com/2019/us-lawmakers-raise-questions-misleading-amazons-choice-recommendations/
+- https://www.engadget.com/2019/08/12/senators-want-to-know-why-amazon-choice-recommends-junk/
+- https://digiday.com/retail/amazon-offered-vendors-amazons-choice-labels-return-ad-spending-lower-prices/ (2017 vendor pilot)
+- https://reviewed.com/ovens/features/amazon-finally-explains-how-it-picks-its-amazons-choice-products
+- https://www.howtogeek.com/412610/amazons-choice-who-chooses-it-and-how-does-it-work/
+- https://finance.biggo.com/news/f4bdcbc2-d5ce-4b36-bb9e-6849598d4b85 (Alexa for Shopping in Japan, Nov 12 2026)
+- https://theaccrueagency.com/blog/black-friday-on-amazon-ca-in-2026-what-changed-for-brands/ (Alexa for Shopping in Canada)
+
+### Vendor / agency (verify claims)
+- https://www.threecolts.com/blog/amazons-choice-guide/ (Nov 2026; separates Amazon claims from opinion)
+- https://amzbase.com/guides/amazons-choice/ (Overall Pick tooltip text, checked 2026-08-01)
+- https://omt.de/amazon-marketing/amazon-choice (label variants incl. New Arrival Pick)
+- https://myamazonguy.com/news/amazon-new-and-notable-arrival-badge/ (New / Notable Arrival badges)
+- https://sellersasksellers.com/t/amazons-choice-vs-overall-pick/5990 (sellers on Overall Pick / New Arrival Pick)
+- https://estorefactory.com/amazon-update/amazon-choice-badge-gets-a-revamp-july-06-2023
+- https://www.estorefactory.com/blog/amazons-choice-criteria-unveiled/
+- https://www.profitero.com/blog/2018/11/the-impact-of-amazon-badges-on-traffic-and-conversion (+25% conversion, 37K products)
+- https://www.edesk.com/blog/amazon-choice-badge/
+- https://keywords.am/blog/amazon-choice-badge/
+- https://www.soldscope.com/blog/earn-amazon-prime-best-seller-choice-badges
+- https://www.sellerapp.com/blog/amazon-badges/
+- https://evolveamz.com/amazon-choice-badge-strategy-2026-2/ (unverified thresholds)
+- https://print2webcorp.com/amazon-choice-badge/
+- https://www.marketrocket.co.uk/2026/01/21/amazons-choice-keyword-strategy-winning-search-results-and-conversions/
+- https://www.intentwise.com/blog/explained-what-does-amazon-choice-mean
+- https://www.sellersprite.com/en/blog/amazon-choice
+- https://www.sellersprite.com/en/blog/The-Amazon-Choice-Badge-How-Ranking-Affects-It
+- https://www.ecomengine.com/blog/amazons-choice
+- https://www.helium10.com/es/blog/what-is-amazons-choice/
+- https://channelx.world/2020/03/amazon-trademark-usage-guidelines/ (no Amazon badges in product images)
+- https://myamazonguy.com/advertising/amazon-brand-usage-guidelines-for-ppc/
+- https://sellerengine.com/how-to-become-amazons-choice/

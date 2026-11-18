@@ -28,6 +28,13 @@ Agent steps:
 5. Validator (see `compliance_rules.md`) must pass before anything is shown as final.
 6. Produce 3 variants that differ in which intent cluster leads.
 
+## Phase 2b: Amazon's Choice targets (see research 04)
+
+1. Agent ranks 1–3 badge-target queries: exact relevance, moderate volume, weak current holder.
+2. Seller checks each query by hand (logged out, incognito, only looking) and fills `data/templates/badge_watch.csv`.
+3. Agent scores the inputs per query: relevance (phrase in title/Highlights), purchase share (SQP), rating, return rate (FBA returns report), price vs the recorded competitor set, days of stock cover (FBA inventory). It flags the weakest input.
+4. KPI is purchase share on the target queries, not the badge itself.
+
 ## Phase 3: manual launch check
 
 - Seller updates the listing by hand, waits a day or two, and checks placement for the top keywords (logged out, incognito, only looking).

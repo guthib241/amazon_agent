@@ -7,6 +7,8 @@ This project builds `amazon_agent`, a keyword research and listing optimisation 
 - `docs/compliance_rules.md`: these rules are hard limits. Never write code that breaks them.
 - `research/01_keywords_listing_cosmo_rufus.md`: keyword methods, listing rules, COSMO and Rufus.
 - `research/02_worldwide_marketplaces.md`: per-store rules for all 23 Amazon marketplaces.
+- `research/03_country_neutral_round.md`: methods, automation rules, SP-API roles.
+- `research/04_amazons_choice.md`: how Amazon's Choice is awarded and the badge-target plan.
 
 ## Non-negotiables
 
@@ -16,6 +18,8 @@ This project builds `amazon_agent`, a keyword research and listing optimisation 
 - Every write to Amazon needs explicit human approval.
 - Every SP-API request sets the user agent to include `Agent/amazon_agent`.
 - Credentials live in `.env` (never committed).
+- Use Amazon data at inference time only (scoring, clustering, prompts). Never train or fine-tune models on it (reported BSA Section 4.2).
+- Amazon's Choice status is never scraped; it comes from the seller's manual `data/templates/badge_watch.csv`.
 
 ## Tech defaults
 

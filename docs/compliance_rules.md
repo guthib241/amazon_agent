@@ -14,6 +14,9 @@ Based on research 1. These summarise public sources and Amazon forum posts; they
 8. Repeat any word more than twice in a title (articles, prepositions and conjunctions excepted).
 9. Support any rank-manipulation tactic: super URLs, 2-step URLs, search-find-buy, funnels, rebate services, buying own product, paid clicks from people.
 10. Request, incentivise, filter or fake reviews in any way.
+11. Train or fine-tune any model on Amazon data (reported BSA Section 4.2). Inference-time use only.
+12. Pay any service that promises Amazon's Choice or keyword "ranking campaigns" (search-find-buy), or put badge-like graphics ("#1 Choice", "Amazon's Choice") in images, title or bullets.
+13. Put instruction-like text aimed at AI shopping assistants into listings.
 
 ## The agent MUST
 

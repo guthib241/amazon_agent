@@ -36,16 +36,21 @@ amazon_agent/
 ├── research/
 │   ├── 01_keywords_listing_cosmo_rufus.md    research report 1
 │   ├── 02_worldwide_marketplaces.md          research report 2
+│   ├── 03_country_neutral_round.md           research report 3
+│   ├── 04_amazons_choice.md                  research report 4 + badge plan
 │   └── sources_all.md                        every link used so far
 └── data/
-    └── raw/               put tool exports here (ignored by git)
+    ├── raw/               put tool exports here (ignored by git)
+    └── templates/         blank sheets the seller fills in by hand (e.g. badge_watch.csv)
 ```
 
 ## Status
 
 - [x] Research 1: keyword methods, listing rules, COSMO, Rufus, compliance
 - [x] Research 2: all 23 Amazon marketplaces worldwide (rules, APIs, compliance)
-- [ ] Research 3: country-neutral rerun, choosing a marketplace, Reddit/Quora/community evidence
+- [x] Research 3: country-neutral rerun (seller experience, marketplace choice, methods, automation)
+- [x] Research 4: Amazon's Choice: how it is awarded, legitimate plan, badge_watch template
+- [ ] Gap: Reddit/Quora and non-English seller communities (not yet found with links)
 - [ ] Keyword merger and scorer
 - [ ] Listing draft generator and validator
 - [ ] SP-API integration

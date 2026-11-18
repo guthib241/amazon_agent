@@ -33,7 +33,7 @@ from ..config import ConfigError, HARD_CEILING_USD, Settings, load_settings, mod
 from ..fsutil import atomic_write_bytes, atomic_write_json, atomic_write_text, read_csv_dicts, read_json
 from ..keywords.importers import SUPPORTED, raw_files
 from ..ledger import BudgetExceeded, Ledger
-from ..inbox import read_inbox
+from ..inbox import InboxBusy, read_inbox
 from ..inbox import resolve as watch_resolve
 from ..inbox import scan as watch_scan
 from ..listing.approve import (ApprovalError, METRICS_HEADER, add_metrics, approve_variant, export_approved,
@@ -355,6 +355,8 @@ class AgentUI:
             out = watch_resolve(s, self.ledger, str(body.get("id", "")), slug)
         except (KeyError, FileNotFoundError) as exc:
             raise ApiError(400, str(exc).strip("'")) from exc
+        except InboxBusy as exc:
+            raise ApiError(409, str(exc)) from exc
         if slug:
             activity.Activity(self.ledger, None).emit("info", "Added a file from your Downloads folder", product=slug)
             self._maybe_auto_run(slug)

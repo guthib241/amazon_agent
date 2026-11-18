@@ -27,7 +27,36 @@ SFR_HINTS = ("search frequency rank", "frequency rank", "häufigkeitsrang", "ran
              "classifica frequenza", "検索頻度ランク")
 VOLUME_HINTS = ("search volume", "search query volume", "suchvolumen", "volume de recherche", "volumen de búsqueda", "volume di ricerca",
                 "volume de pesquisa", "zoekvolume", "検索ボリューム")
-BRAND_HINTS = ("brand", "marke", "marque", "marca", "merk", "ブランド")
+# Whole words of the column name ("Marke" yes, "Marketplace" or "Produktmerkmal" no); CJK matches anywhere.
+BRAND_HINTS = ("brand", "brands", "marke", "marken", "marque", "marques", "marca", "marcas", "merk", "merken", "ブランド")
+ASIN_HINTS = ("asin", "asins")
+# Number columns that name the brand hold counts, shares and prices, not brand names (Search Query Performance
+# Brand View: "Impressions: Brand Count", "Clicks: Brand Share %", "Clicks: Brand Price (Median)").
+BRAND_METRIC_WORDS = ("count", "counts", "share", "shares", "price", "prices", "rate", "rates", "median")
+
+
+def _glued(ch: str) -> bool:
+    """A letter of a script that puts spaces between words (Latin, Greek, Cyrillic...). Digits, signs and
+    Chinese or Japanese characters (written without spaces) do not make a hint part of a longer word."""
+    return ch.isalpha() and ord(ch) < 0x2E80
+
+
+def _has_word(header: str, hints: tuple[str, ...]) -> bool:
+    """True when one of the hints is a whole word of the (normalised) column name, not part of a longer word:
+    'marke' is in 'top geklickte marke #1' but not in 'marketplace'; 'asin' is in 'クリック数上位asin #1' and
+    'asin1' but not in 'basin'. A CJK hint matches anywhere."""
+    for x in hints:
+        if any(ord(ch) > 0x2E80 for ch in x):
+            if x in header:
+                return True
+            continue
+        i = header.find(x)
+        while i >= 0:
+            j = i + len(x)
+            if (i == 0 or not _glued(header[i - 1])) and (j == len(header) or not _glued(header[j])):
+                return True
+            i = header.find(x, i + 1)
+    return False
 
 
 @dataclass
@@ -214,8 +243,9 @@ def parse_file(path: Path, source_hint: str = "other") -> tuple[list[KeywordRow]
     vol_cols = [i for i, h in enumerate(hnorm)
                 if any(x in h for x in VOLUME_HINTS) and "growth" not in h and "%" not in h and "wachstum" not in h]
     vol_col = min(vol_cols, key=lambda i: _volume_priority(header[i])) if vol_cols else None
-    brand_cols = [i for i, h in enumerate(hnorm) if any(x in h for x in BRAND_HINTS)]
-    asin_cols = [i for i, h in enumerate(hnorm) if "asin" in h and "share" not in h and "count" not in h]
+    brand_cols = [i for i, h in enumerate(hnorm)
+                  if _has_word(h, BRAND_HINTS) and not _has_word(h, BRAND_METRIC_WORDS) and "%" not in h]
+    asin_cols = [i for i, h in enumerate(hnorm) if _has_word(h, ASIN_HINTS) and "share" not in h and "count" not in h]
     click_share_cols = [i for i, h in enumerate(hnorm) if "click share" in h and ("#" in h or "product" in h)]
     conv_share_cols = [i for i, h in enumerate(hnorm) if "conversion share" in h]
     metric_cols = _metric_columns(hnorm)
@@ -235,7 +265,8 @@ def parse_file(path: Path, source_hint: str = "other") -> tuple[list[KeywordRow]
         n = norm_keyword(term)
         if not n or find_asins(term) or len(n.split()) > 12 or not re.search(r"[^\W\d_]", n):
             continue
-        brands = [row[i].strip() for i in brand_cols if i < len(row) and row[i].strip()]
+        # A brand name has at least one letter: a bare number or price ("32", "$24.99") is never one.
+        brands = [row[i].strip() for i in brand_cols if i < len(row) and re.search(r"[^\W\d_]", row[i])]
         asins = [row[i].strip() for i in asin_cols if i < len(row) and row[i].strip() and find_asins(row[i])]
         brands_seen.update(b for b in brands if b not in ("-", "N/A"))
         extra: dict = {}
@@ -271,30 +302,47 @@ def raw_files(raw_dir: Path) -> list[Path]:
                   and p.name.upper() != "README.TXT")
 
 
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:  # removed while importing: parse_file reports it
+        return 0.0
+
+
 def import_all(raw_dir: Path) -> tuple[list[MergedKeyword], set[str], list[dict]]:
+    raw_dir = Path(raw_dir)
     merged: dict[str, MergedKeyword] = {}
     brands: set[str] = set()
-    files_info = []
-    for path in raw_files(raw_dir):
+    info_by_file: dict[str, dict] = {}
+    files = raw_files(raw_dir)
+    names = {p: str(p.relative_to(raw_dir)).replace("\\", "/") for p in files}
+    # Oldest file first, so a newer download (for example next week's Search Query Performance) replaces the
+    # numbers of an older one. Same time: by name, so the result never depends on the order the disk lists them.
+    for path in sorted(files, key=lambda p: (_mtime(p), names[p])):
+        name = names[path]
         hint = {"poe": "poe", "top_search_terms": "tst", "sqp": "sqp"}.get(path.parent.name.lower(), "other")
         try:
             rows, seen = parse_file(path, hint)
         except Exception as exc:  # a broken file must not stop the others
-            files_info.append({"file": str(path.relative_to(raw_dir)), "rows": 0, "error": str(exc)})
+            info_by_file[name] = {"file": name, "rows": 0, "error": str(exc)}
             continue
         brands |= seen
-        files_info.append({"file": str(path.relative_to(raw_dir)).replace("\\", "/"), "rows": len(rows),
-                           "type": rows[0].source if rows else hint})
+        info_by_file[name] = {"file": name, "rows": len(rows), "type": rows[0].source if rows else hint}
+        # This file's extra numbers per keyword. Inside one file a search term can appear twice once normalised
+        # ("stainless steel" and "stainless-steel"); rows are listed by importance, so the first row keeps its
+        # numbers and the weekly count is the largest. Then the whole file replaces older files' numbers.
+        file_extra: dict[str, dict] = {}
         for r in rows:
             m = merged.get(r.norm)
             if m is None:
                 m = merged[r.norm] = MergedKeyword(norm=r.norm, term=r.term)
             m.sources.add(r.source)
             m.files.add(r.file)
+            fx = file_extra.setdefault(r.norm, {})
             if r.source == "sqp":
                 # Weekly real search counts: kept apart from POE's 90/360-day volumes (different scales).
                 if r.volume is not None:
-                    m.extra["sqp_volume"] = max(r.volume, m.extra.get("sqp_volume", 0))
+                    fx["sqp_volume"] = max(r.volume, fx.get("sqp_volume", 0))
             elif r.volume is not None and (m.volume is None or r.volume > m.volume):
                 m.volume, m.volume_window = r.volume, r.volume_window
             if r.sfr is not None and (m.sfr is None or r.sfr < m.sfr):
@@ -302,5 +350,9 @@ def import_all(raw_dir: Path) -> tuple[list[MergedKeyword], set[str], list[dict]
             m.brands.update(r.brands)
             m.asins.update(r.asins)
             for k, v in r.extra.items():
-                m.extra.setdefault(k, v)
+                fx.setdefault(k, v)
+        for norm, fx in file_extra.items():
+            # A weekly count and its numbers: the newest file's week replaces older weeks (never the largest).
+            merged[norm].extra.update(fx)
+    files_info = [info_by_file[names[p]] for p in files]  # in name order, as listed
     return sorted(merged.values(), key=lambda k: k.norm), brands, files_info

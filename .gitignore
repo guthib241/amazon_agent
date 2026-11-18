@@ -10,6 +10,7 @@ data/raw/
 data/processed/
 data/products/*/raw/
 data/products/*/processed/
+data/products/*/reports/
 data/state/
 data/cache/
 data/logs/

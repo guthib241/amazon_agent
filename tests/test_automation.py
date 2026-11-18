@@ -1,12 +1,11 @@
 """Auto mode: seed terms, approval, retries and auto-run. Never touches Amazon."""
 import shutil
-import time
 from datetime import datetime, timedelta
 
 from conftest import CARD, SAMPLES
 
 from amazon_agent.config import load_settings
-from amazon_agent.fsutil import atomic_write_json, read_csv_dicts, read_json
+from amazon_agent.fsutil import atomic_write_json, read_csv_dicts
 from amazon_agent.ledger import Ledger
 from amazon_agent.llm import LLM
 from amazon_agent.pipeline import pick_for_auto_approve, run_all
@@ -74,7 +73,8 @@ def _v(label, errors=0, warnings=0):
 def test_auto_approve_never_picks_a_draft_with_problems(tmp_path):
     vdir = tmp_path / "v"
     _write_variants(vdir, [_v("A", warnings=2), _v("B", errors=1), _v("C", warnings=1)],
-                    {"recommended": "B", "variants": [{"label": "C", "unsupported_statements": ["holds 2 l"]}]})
+                    {"recommended": "B", "variants": [{"label": "A", "unsupported_statements": [], "keyword_stuffing": False},
+                                                      {"label": "C", "unsupported_statements": ["holds 2 l"]}]})
     label, why = pick_for_auto_approve(vdir)
     assert label == "A"          # B breaks a rule, C has an unsupported statement
     _write_variants(vdir, [_v("A", errors=1), _v("B", errors=2), _v("C", errors=1)])

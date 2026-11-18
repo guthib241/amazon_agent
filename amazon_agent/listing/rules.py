@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 from ..product.card import facts_text, normalise, number_facts_text
 from ..stores import StoreRules
 from ..textutil import (
+    WORD_CHARS,
     contains_phrase,
     find_asins,
     is_emoji_or_symbol,
@@ -68,8 +69,9 @@ PESTICIDE_CLAIMS = {"antibacterial", "anti bacterial", "antimicrobial", "anti mi
 WEAK_CLAIMS = ["treat", "treats", "prevent", "prevents", "heal", "heals", "relief", "natural", "sustainable",
                "recyclable", "water resistant", "durable", "safe"]
 
-_URL_RE = re.compile(r"(https?://|www\.|\b[\w-]+\.(com|net|org|de|co\.uk|in|jp)\b)", re.IGNORECASE)
-_EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.]+\b")
+# WORD_CHARS adds combining marks to \w, so a Hindi or Arabic name ending in a vowel sign is still caught.
+_URL_RE = re.compile(r"(https?://|www\.|\b[" + WORD_CHARS + r"-]+\.(com|net|org|de|co\.uk|in|jp)\b)", re.IGNORECASE)
+_EMAIL_RE = re.compile(r"\b[" + WORD_CHARS + r".+-]+@[" + WORD_CHARS + r"-]+\.[" + WORD_CHARS + r".]+\b")
 _PHONE_RE = re.compile(r"(?<!\d)(\+?\d[\d\s().-]{8,}\d)(?!\d)")
 _HTML_RE = re.compile(r"<[^>]+>")
 

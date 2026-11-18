@@ -35,7 +35,7 @@ from .listing.export import paste_ready, review_report
 from .listing.writer import finish_variant, write_drafts
 from .llm import LLM, LLMBadOutput, LLMFatalError, LLMTemporaryError, LLMUnavailable
 from .logs import get_logger
-from .product.card import card_hash, facts_hash, load_card, missing_fields, normalise, save_card, writer_facts
+from .product.card import card_hash, facts_hash, load_card, missing_fields, save_card, writer_facts
 from .stores import rules_for
 
 log = get_logger("pipeline")
@@ -210,18 +210,27 @@ class FilesStep(Step):
         return StepResult("done", f"Found {len(files)} keyword file{'s' if len(files) != 1 else ''}")
 
 
+def _plain_numbers(extra: dict) -> dict:
+    """The extra numbers from the downloads (Search Query Performance, POE growth, click shares...) as a plain
+    dict of numbers. They stay on this PC for scoring and are never sent to the AI model (concern C15)."""
+    return {str(k): v for k, v in (extra or {}).items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+
+
 class ImportStep(Step):
     name = "import"
     outputs = ("processed/keywords_merged.json", "processed/brands_seen.json")
+    # Raise when keywords_merged.json gains fields, so files written by an older version are rebuilt once.
+    FORMAT = 2
 
     def fingerprint(self, ctx):
-        return _fhash(*raw_files(ctx.pdir / "raw"))
+        return sha256_obj([_fhash(*raw_files(ctx.pdir / "raw")), self.FORMAT])
 
     def run(self, ctx):
         merged, brands, files_info = import_all(ctx.pdir / "raw")
         rows = [{"norm": m.norm, "term": m.term, "sources": sorted(m.sources), "volume": m.volume,
                  "volume_window": m.volume_window, "sfr": m.sfr, "brands": sorted(m.brands),
-                 "asins": sorted(m.asins), "files": sorted(m.files)} for m in merged]
+                 "asins": sorted(m.asins), "files": sorted(m.files), "extra": _plain_numbers(m.extra)}
+                for m in merged]
         atomic_write_json(_p(ctx, "keywords_merged.json"), rows)
         atomic_write_json(_p(ctx, "brands_seen.json"), sorted(brands, key=str.lower))
         atomic_write_json(_p(ctx, "import_report.json"), files_info)
@@ -231,7 +240,8 @@ class ImportStep(Step):
         atomic_write_csv(_p(ctx, "keywords_merged.csv"), header, table)
         stamp = datetime.now().strftime("%Y%m%d-%H%M")
         atomic_write_csv(_p(ctx, f"history/keywords_merged_{stamp}.csv"), header, table)
-        kinds = {"poe": "Product Opportunity Explorer", "tst": "Top Search Terms", "other": "your own list"}
+        kinds = {"poe": "Product Opportunity Explorer", "tst": "Top Search Terms", "sqp": "Search Query Performance",
+                 "other": "your own list"}
         for f in files_info:
             if f.get("error"):
                 activity.current().warn(f"Could not read {f['file']}", f["error"])
@@ -325,14 +335,25 @@ class PlanStep(Step):
         return StepResult("done", f"{len(groups)} shopper intents, {len(plan.get('target_phrases', []))} long-tail targets")
 
 
+def _vnum(version) -> int | None:
+    """'v012' -> 12 (None for anything else). Versions are compared as numbers, so v1000 comes after v999."""
+    m = re.fullmatch(r"v(\d+)", str(version))
+    return int(m.group(1)) if m else None
+
+
 def _version_for(ctx: Ctx, fingerprint: str) -> str:
-    """Same inputs -> same draft version number, so a restart never creates a duplicate version."""
+    """Same inputs -> same draft version number, so a restart never creates a duplicate version.
+
+    The number is reused only while it is still the newest one. If the inputs go back to an earlier state
+    (change the card, then change it back), the drafts get a new, higher number: the old folder is never
+    overwritten and the newest drafts are always the ones built from the current inputs."""
     index_path = ctx.drafts / "index.json"
     index = read_json(index_path, {}) or {}
-    if fingerprint in index:
-        return index[fingerprint]
-    nums = [int(m.group(1)) for v in index.values() if (m := re.fullmatch(r"v(\d+)", v))]
-    version = f"v{(max(nums) + 1 if nums else 1):03d}"
+    newest = max((n for v in index.values() if (n := _vnum(v)) is not None), default=0)
+    current = index.get(fingerprint)
+    if current is not None and _vnum(current) == newest:
+        return current
+    version = f"v{newest + 1:03d}"
     index[fingerprint] = version
     atomic_write_json(index_path, index)
     return version
@@ -340,8 +361,9 @@ def _version_for(ctx: Ctx, fingerprint: str) -> str:
 
 def latest_version(pdir: Path) -> str | None:
     index = read_json(pdir / "drafts" / "index.json", {}) or {}
-    done = [v for v in index.values() if (pdir / "drafts" / v / "variants.json").exists()]
-    return max(done) if done else None
+    done = [v for v in index.values()
+            if _vnum(v) is not None and (pdir / "drafts" / v / "variants.json").exists()]
+    return max(done, key=_vnum) if done else None
 
 
 class WriteStep(Step):
@@ -469,27 +491,45 @@ class ApprovalStep(Step):
                 activity.current().info(f"Approved draft {label} by itself (auto mode): {why}",
                                         "Paste it into Seller Central yourself; the agent never changes your Amazon listing.")
                 return StepResult("done", f"Draft {version} {label} approved automatically")
+            if why == NO_REVIEW_FOR_AUTO_APPROVE:
+                return StepResult("waiting_user", f"Draft {version} is ready and waits for you: {why}")
             return StepResult("waiting_user", f"Draft {version} is ready, but no draft passed every check, so it "
                                               f"waits for you ({why})")
         return StepResult("waiting_user", f"Draft {version} is ready for you to approve "
                                           f"(Drafts tab, or: amazon_agent approve {ctx.product})")
 
 
+NO_REVIEW_FOR_AUTO_APPROVE = (
+    "auto-approve only picks a draft that the final review has checked, and these drafts have no final review. "
+    "Turn on 'Final review of every draft set' and choose a model for 'Hard cases and final review' in Settings")
+
+
 def pick_for_auto_approve(vdir: Path) -> tuple[str | None, str]:
-    """Choose a draft only if it passes every rule AND the final review found nothing unsupported.
-    Order: the review's recommendation first, then fewest warnings."""
+    """Choose a draft only if it passes every rule AND the final review checked it and found no unsupported
+    statements and no keyword stuffing. No final review (or no review entry for a draft) means: wait for the
+    seller. Order: the review's recommendation first, then fewest warnings."""
     data = read_json(vdir / "variants.json", {}) or {}
     review = read_json(vdir / "review.json", None)
-    reviewed = {v.get("label"): v for v in (review or {}).get("variants", [])}
+    entries = review.get("variants") if isinstance(review, dict) else None
+    reviewed = {v.get("label"): v for v in (entries if isinstance(entries, list) else []) if isinstance(v, dict)}
+    if not reviewed:
+        return None, NO_REVIEW_FOR_AUTO_APPROVE
     ok = []
+    not_checked = []
     for v in data.get("variants", []):
         if v["report"]["errors"]:
             continue
         rv = reviewed.get(v["label"])
-        if rv and (rv.get("unsupported_statements") or rv.get("keyword_stuffing")):
+        if rv is None:
+            not_checked.append(v["label"])
+            continue
+        if rv.get("unsupported_statements") or rv.get("keyword_stuffing"):
             continue
         ok.append(v)
     if not ok:
+        if not_checked:
+            return None, ("every draft has a rule problem or a review warning, or was not checked by the final "
+                          f"review (draft {', '.join(not_checked)})")
         return None, "every draft has a rule problem or a review warning"
     rec = (review or {}).get("recommended")
     ok.sort(key=lambda v: (v["label"] != rec, len(v["report"]["warnings"]),
@@ -607,7 +647,7 @@ def estimate_run_cost(settings: Settings, ledger: Ledger, products: list[str] | 
         except Exception:
             continue
         rows = {r.step: r for r in ledger.steps_for(slug)}
-        todo = lambda name: rows.get(name) is None or rows[name].status != "done"  # noqa: E731
+        todo = lambda name, rows=rows: rows.get(name) is None or rows[name].status != "done"  # noqa: E731
         cost = 0.0
         if missing_fields(card):
             per[slug] = 0.0

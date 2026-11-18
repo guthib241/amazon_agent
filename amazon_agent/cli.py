@@ -18,7 +18,7 @@ from .listing.approve import approve_interactive, mark_published, record_metrics
 from .llm import LLM, LLMError
 from .llm import pricing
 from .logs import setup_logging
-from .pipeline import STEP_NAMES, Ctx, latest_version, list_products, run_all
+from .pipeline import STEP_NAMES, latest_version, list_products, run_all
 from .product.card import facts_hash, load_card, save_card, writer_facts
 from .product.intake import confirm_seeds, run_intake
 from .stores import rules_for
@@ -265,8 +265,8 @@ def cmd_doctor(args):
     print(f"  [{'!' if settings.stop_file.exists() else 'OK'}] {'PAUSED (STOP file)' if settings.stop_file.exists() else 'not paused'}")
     if platform.system() == "Windows":
         r = subprocess.run(["schtasks", "/Query", "/TN", "amazon_agent"], capture_output=True, text=True)
-        print(f"  [{'OK' if r.returncode == 0 else '!'}] Windows scheduled task "
-              f"{'installed' if r.returncode == 0 else 'not installed (run scripts\\install_windows_task.bat)'}")
+        task_state = "installed" if r.returncode == 0 else "not installed (run scripts\\install_windows_task.bat)"
+        print(f"  [{'OK' if r.returncode == 0 else '!'}] Windows scheduled task {task_state}")
     if args.ping:
         _, ledger, llm = _setup(args)
         try:

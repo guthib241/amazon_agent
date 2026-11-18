@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sys
 import unicodedata
 
 STOPWORDS: dict[str, set[str]] = {
@@ -25,7 +26,47 @@ STOPWORDS: dict[str, set[str]] = {
     "ja": set(),
 }
 
-_WORD_RE = re.compile(r"[\w]+(?:['’][\w]+)?", re.UNICODE)
+
+def _symbol_mark(cp: int) -> bool:
+    """Marks that belong to emoji and symbols, not to letters: the combining marks for symbols (U+20D0-U+20FF,
+    such as the keycap in '1️⃣') and the variation selectors (such as the emoji selector U+FE0F in '✔️')."""
+    return 0x20D0 <= cp <= 0x20FF or 0xFE00 <= cp <= 0xFE0F or 0xE0100 <= cp <= 0xE01EF
+
+
+def _mark_class() -> str:
+    """Regex character-class body (no brackets) holding the combining marks that belong to letters (categories
+    Mn and Mc), as compact ranges. Python's \\w does not match these, so without them Hindi vowel signs or Arabic
+    harakat would split one word into pieces. Enclosing marks (Me) and the marks of emoji and symbols are left
+    out, so they still end a word: '1️⃣Best' is the number 1 and the word 'best', as before."""
+    ranges: list[tuple[int, int]] = []
+    start = prev = -1
+    for cp, cat in enumerate(map(unicodedata.category, map(chr, range(sys.maxunicode + 1)))):
+        if cat in ("Mn", "Mc") and not _symbol_mark(cp):
+            if start < 0:
+                start = cp
+            prev = cp
+        elif start >= 0:
+            ranges.append((start, prev))
+            start = -1
+    if start >= 0:
+        ranges.append((start, prev))
+
+    def esc(cp: int) -> str:
+        return "\\u%04x" % cp if cp <= 0xFFFF else "\\U%08x" % cp
+
+    return "".join(esc(a) if a == b else esc(a) + "-" + esc(b) for a, b in ranges)
+
+
+# Regex character-class bodies, used as "[" + WORD_CHARS + "]": letter marks, and word characters (letters,
+# digits, underscore and letter marks). A mark belongs to the letter before it, so a word starts with a
+# letter, digit or underscore and goes on through letters, digits and marks.
+MARKS = _mark_class()
+WORD_CHARS = r"\w" + MARKS
+_WORD = r"\w[" + WORD_CHARS + r"]*"
+_WORD_RE = re.compile(_WORD + r"(?:['’]" + _WORD + r")?")
+_PLAIN_WORD_CHAR_RE = re.compile(r"\w")  # letter, digit or underscore (no marks)
+_MARK_RE = re.compile("[" + MARKS + "]")
+_WORD_CHAR_RE = re.compile("[" + WORD_CHARS + "]")
 _ASIN_RE = re.compile(r"\b(?:B0[0-9A-Z]{8}|\d{9}[\dX])\b", re.IGNORECASE)
 _SPACE_RE = re.compile(r"\s+")
 
@@ -60,15 +101,32 @@ def utf8_len(text: str) -> int:
     return len((text or "").encode("utf-8"))
 
 
+def word_bounded(text: str, start: int, end: int) -> bool:
+    """True if text[start:end] is not glued to a word on either side. Letter marks count as part of the
+    letter before them: 'पान' is not a whole word inside 'पानी' (a vowel sign follows). Emoji and keycap marks
+    are not in MARKS, so they never glue an emoji to the word next to it ('✔️Best', '#1️⃣ by')."""
+    if end < len(text) and _WORD_CHAR_RE.match(text, end):
+        return False
+    i = start - 1
+    while i >= 0 and _MARK_RE.match(text, i):
+        i -= 1
+    return i < 0 or not _PLAIN_WORD_CHAR_RE.match(text, i)
+
+
 def contains_phrase(text: str, phrase: str) -> bool:
-    """Whole-word phrase match on normalised text (works for Latin scripts; substring for CJK)."""
+    """Whole-word phrase match on normalised text (works for Latin, Indic and Arabic scripts; substring for CJK)."""
     p = norm_text(phrase)
     if not p:
         return False
     t = norm_text(text)
     if any(ord(ch) > 0x2E80 for ch in p):  # CJK: no word boundaries
         return p in t
-    return re.search(r"(?<!\w)" + re.escape(p) + r"(?!\w)", t) is not None
+    i = t.find(p)
+    while i >= 0:
+        if word_bounded(t, i, i + len(p)):
+            return True
+        i = t.find(p, i + 1)
+    return False
 
 
 def find_asins(text: str) -> list[str]:
@@ -102,14 +160,30 @@ _UNITS = {
 }
 _UNIT_OF = {alias: key for key, aliases in _UNITS.items() for alias in aliases}
 _NUM_UNIT_RE = re.compile(r"(\d+(?:[.,]\d+)*)\s?(°[cf]|[^\W\d_]+|℃)?", re.UNICODE)
+# A bare "in" after a number surely means inches where a size ends: at the end of the text or line, before
+# punctuation, before a dimension sign ('10 in x 12 in') or a size word or label ('12 in wide', '12 in L x 10 in W',
+# '12 in diameter'). Before any other word or number it may be the word "in" ('2 in 1', '4 in a box') or inches
+# ('13 in laptops'); number_facts says how to read that case.
+_INCH_AFTER_IN = re.compile(r"[ \t]*(?:$|[^\S \t]|[^\w\s]|x(?![^\W\d_])"
+                            r"|(?:wide|tall|long|high|deep|thick|l|w|h|d|dia|diam|diameter)(?!\w))")
 
 
-def number_facts(text: str) -> set[tuple[str, str]]:
-    """Numbers with their unit: '750 ml' -> ('750', 'ml'); '24 hours' -> ('24', 'h'); '3' -> ('3', '')."""
+def number_facts(text: str, both_readings: bool = False) -> set[tuple[str, str]]:
+    """Numbers with their unit: '750 ml' -> ('750', 'ml'); '24 hours' -> ('24', 'h'); '3' -> ('3', '').
+    A bare 'in' followed by another word ('2 in 1', '13 in laptops') can be the word "in" or inches. It is read
+    as a bare number by default (the strict reading for a draft, so '2 in 1' is not taken for inches). With
+    both_readings=True, used for the product card (the trusted side), both readings are kept, so a card saying
+    '13 in laptops' still supports a draft saying '13 inches'."""
     out = set()
-    for m in _NUM_UNIT_RE.finditer(nfkc(text).casefold()):
+    t = nfkc(text).casefold()
+    for m in _NUM_UNIT_RE.finditer(t):
         core = re.sub(r"[.,]", "", m.group(1)).lstrip("0") or "0"
-        unit = _UNIT_OF.get((m.group(2) or "").strip(), "")
+        word = (m.group(2) or "").strip()
+        unit = _UNIT_OF.get(word, "")
+        if word == "in" and not _INCH_AFTER_IN.match(t, m.end()):
+            if both_readings:
+                out.add((core, "in"))
+            unit = ""
         out.add((core, unit))
     return out
 
@@ -117,7 +191,7 @@ def number_facts(text: str) -> set[tuple[str, str]]:
 def unsupported_numbers(text: str, facts: str) -> list[str]:
     """Numbers in `text` that the facts do not support. A number with a known unit must appear in the facts
     with the same unit ('1 litre' is not supported by 'pack of 1'); a bare number needs the number anywhere."""
-    have = number_facts(facts)
+    have = number_facts(facts, both_readings=True)
     have_cores = {c for c, _ in have}
     bad = []
     for core, unit in sorted(number_facts(text)):

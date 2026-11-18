@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+from .logs import get_logger
+
+log = get_logger("config")
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -21,6 +26,9 @@ BLOCKED_MODEL_WORDS = ("fable", "mythos")
 DEFAULT_MODEL_FAST = "claude-haiku-5-5"      # sorting and grouping many keywords
 DEFAULT_MODEL_MAIN = "claude-sonnet-5-5"     # writing titles, bullets, descriptions
 DEFAULT_MODEL_STRONG = "claude-opus-5-5"     # only for hard cases: last-chance repair and final review
+
+BATCH_MODES = ("off", "overnight", "always")
+SPAPI_REGIONS = ("na", "eu", "fe")
 
 
 class ConfigError(Exception):
@@ -43,9 +51,12 @@ def _env_float(name: str, default: float) -> float:
     if not raw:
         return default
     try:
-        return float(raw)
+        value = float(raw)
     except ValueError as exc:
         raise ConfigError(f"{name} must be a number, got {raw!r}") from exc
+    if not math.isfinite(value):        # "nan" would slip past every limit check
+        raise ConfigError(f"{name} must be a number, got {raw!r}")
+    return value
 
 
 def check_model_allowed(model: str) -> str:
@@ -151,10 +162,33 @@ def _read_ui_settings(data_dir: Path) -> dict:
             data = json.load(fh)
     except (OSError, ValueError):
         return {}
+    if not isinstance(data, dict):
+        return {}
     return {k: v for k, v in data.items() if k in UI_SETTING_KEYS}
 
 
-def validate_ui_settings(values: dict) -> dict:
+_warned_saved: set = set()
+
+
+def _load_saved_ui_settings(data_dir: Path) -> dict:
+    """Settings saved from the UI, checked one by one. A value that was fine when it was saved but isn't any
+    more (a model whose price was removed in an update, a hand-edited file) is skipped with a warning, so the
+    .env value or the default is used and every command (and the control panel, to fix it) still starts.
+    The folder to watch is not checked here: a USB drive may be unplugged for now; the watcher skips it."""
+    out: dict = {}
+    for k, v in _read_ui_settings(data_dir).items():
+        try:
+            out.update(validate_ui_settings({k: v}, check_folder=False))
+        except ConfigError as exc:
+            mark = (str(data_dir), k, repr(v))
+            if mark not in _warned_saved:
+                _warned_saved.add(mark)
+                log.warning("Saved setting %s was skipped (%s); using the .env value or the default instead. "
+                            "Save it again in Settings to fix it.", k, exc)
+    return out
+
+
+def validate_ui_settings(values: dict, check_folder: bool = True) -> dict:
     """Check settings changed in the UI. Raises ConfigError with a plain-language message."""
     out: dict = {}
     for k, v in values.items():
@@ -169,24 +203,28 @@ def validate_ui_settings(values: dict) -> dict:
                 f = float(v)
             except (TypeError, ValueError) as exc:
                 raise ConfigError("Spending limits must be numbers.") from exc
+            if not math.isfinite(f):        # NaN passes both checks below and would switch the limit off
+                raise ConfigError("Spending limits must be numbers.")
             if f <= 0:
                 raise ConfigError("Spending limits must be more than $0.")
             if f > HARD_CEILING_USD:
                 raise ConfigError(f"The limit can't be more than ${HARD_CEILING_USD:.0f}.")
             out[k] = round(f, 2)
         elif k == "batch_mode":
-            if str(v) not in ("off", "overnight", "always"):
+            mode = str(v).strip().lower()
+            if mode not in BATCH_MODES:
                 raise ConfigError("Half-price mode must be off, overnight or always.")
-            out[k] = str(v)
+            out[k] = mode
         elif k == "spapi_region":
-            if str(v) not in ("", "na", "eu", "fe"):
+            region = str(v or "").strip().lower()
+            if region and region not in SPAPI_REGIONS:
                 raise ConfigError("Amazon region must be na, eu or fe.")
-            out[k] = str(v)
+            out[k] = region
         elif k == "spapi_marketplace_id":
             out[k] = str(v or "").strip()
         elif k == "watch_folder":
             p = str(v or "").strip()
-            if p and not Path(p).expanduser().is_dir():
+            if check_folder and p and not Path(p).expanduser().is_dir():
                 raise ConfigError(f"Folder not found: {p}")
             out[k] = p
         else:
@@ -205,7 +243,12 @@ def validate_ui_settings(values: dict) -> dict:
 def save_ui_settings(data_dir: Path, changes: dict) -> dict:
     from .fsutil import atomic_write_json
 
-    merged = {**_read_ui_settings(data_dir), **validate_ui_settings(changes)}
+    # Saved values are loaded leniently (a stale one is dropped and so cleaned up here); the changes are strict.
+    # A watch folder sent back unchanged is not checked again (its USB drive may be unplugged for now).
+    existing = _load_saved_ui_settings(data_dir)
+    same_folder = ("watch_folder" in changes
+                   and str(changes["watch_folder"] or "").strip() == existing.get("watch_folder"))
+    merged = {**existing, **validate_ui_settings(changes, check_folder=not same_folder)}
     if merged.get("budget_daily_usd", 0) > merged.get("budget_total_usd", HARD_CEILING_USD):
         merged["budget_daily_usd"] = merged.get("budget_total_usd", HARD_CEILING_USD)
     atomic_write_json(ui_settings_path(data_dir), merged)
@@ -241,6 +284,15 @@ def load_settings(root: Path | None = None, env_file: Path | None = None, **over
     daily = _env_float("LLM_BUDGET_DAILY_USD", 10.0)
     if total <= 0 or daily <= 0:
         raise ConfigError("Budgets must be greater than 0.")
+    batch_raw = _env("AGENT_BATCH_MODE")
+    batch_mode = batch_raw.lower() or "off"
+    if batch_mode not in BATCH_MODES:
+        raise ConfigError(f"AGENT_BATCH_MODE must be off, overnight or always, got {batch_raw!r}")
+    region_raw = _env("SPAPI_REGION")
+    spapi_region = region_raw.lower()
+    if spapi_region and spapi_region not in SPAPI_REGIONS:
+        raise ConfigError(f"SPAPI_REGION must be na, eu or fe (or empty to leave the Amazon connection off), "
+                          f"got {region_raw!r}")
 
     stored_key = keystore.get_key()
     env_key = _env("LLM_API_KEY") or _env("ANTHROPIC_API_KEY")
@@ -260,14 +312,16 @@ def load_settings(root: Path | None = None, env_file: Path | None = None, **over
         auto_approve=_env_bool("AGENT_AUTO_APPROVE", False),
         auto_retry=_env_bool("AGENT_AUTO_RETRY", False),
         auto_run_on_files=_env_bool("AGENT_AUTO_RUN_ON_FILES", False),
-        batch_mode=(_env("AGENT_BATCH_MODE") or "off"),
-        spapi_region=_env("SPAPI_REGION").lower(),
+        batch_mode=batch_mode,
+        spapi_region=spapi_region,
         spapi_marketplace_id=_env("SPAPI_MARKETPLACE_ID"),
     )
-    values.update(validate_ui_settings(_read_ui_settings(data_dir)))
+    values.update(_load_saved_ui_settings(data_dir))
     values.update(overrides)
-    values["budget_total_usd"] = min(float(values["budget_total_usd"]), HARD_CEILING_USD)
-    values["budget_daily_usd"] = min(float(values["budget_daily_usd"]), HARD_CEILING_USD)
+    for key in ("budget_total_usd", "budget_daily_usd"):
+        v = float(values[key])
+        # Written so that anything not at or below the ceiling (NaN too) ends at the ceiling.
+        values[key] = v if v <= HARD_CEILING_USD else HARD_CEILING_USD
     for key in ("model_fast", "model_main"):
         check_model_allowed(values[key])
     if values["model_strong"]:

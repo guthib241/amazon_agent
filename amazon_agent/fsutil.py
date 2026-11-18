@@ -7,8 +7,10 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Iterable
 
@@ -27,16 +29,46 @@ def _replace_with_retry(tmp: Path, target: Path, attempts: int = 20) -> None:
             time.sleep(0.25 * (i + 1))
 
 
-def atomic_write_bytes(path: Path, data: bytes) -> None:
-    """Write to a temp file, flush to disk, then swap it in. A power cut never leaves half a file."""
+def _open_temp(path: Path):
+    """A new temp file next to the target (same folder, so the swap is atomic and stays inside the data folder).
+    Its name is unique to this call, so two threads or processes writing the same file never share one.
+    The name has a fixed short length (13 characters), so a long target name never makes the temp path
+    too long for the disk (255-character names) or for Windows (260-character paths)."""
+    while True:
+        tmp = path.with_name(f".{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            return tmp, open(tmp, "xb")
+        except FileExistsError:
+            continue
+
+
+def _write_via_temp(path: Path, write) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with open(tmp, "wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    _replace_with_retry(tmp, path)
+    tmp, fh = _open_temp(path)
+    try:
+        with fh:
+            write(fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace_with_retry(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write to a temp file, flush to disk, then swap it in. A power cut never leaves half a file."""
+    _write_via_temp(path, lambda fh: fh.write(data))
+
+
+def atomic_copy_file(src: Path, target: Path) -> None:
+    """Copy a file the same safe way (temp file next to the target, flushed to disk, then swapped in)."""
+    with open(src, "rb") as fin:
+        _write_via_temp(target, lambda fh: shutil.copyfileobj(fin, fh, 1 << 20))
 
 
 def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:

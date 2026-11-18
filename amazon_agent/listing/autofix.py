@@ -11,20 +11,33 @@ import re
 
 from ..product.card import normalise
 from ..stores import StoreRules
-from ..textutil import contains_phrase, is_emoji_or_symbol, norm_text, stopwords
+from ..textutil import WORD_CHARS, contains_phrase, is_emoji_or_symbol, norm_text, stopwords, word_bounded
 from .rules import PROMO_PHRASES, SUBJECTIVE_WORDS, TITLE_BANNED_CHARS, check_listing
 
 _TRAIL = re.compile(r"[\s,;:/\-–—&+]+$")
+_NOT_WORD = re.compile("[^" + WORD_CHARS + r"\-]")
 CONNECTORS = {"with", "for", "and", "or", "to", "of", "in", "on", "the", "a", "an", "&", "-", "mit", "für", "und",
               "pour", "avec", "et", "para", "con", "y", "per", "e", "voor", "met", "en"}
+
+
+def _cut_out(text: str, pat: re.Pattern) -> str:
+    """Remove every whole-word match of `pat` (word edges as in contains_phrase, so marks stay with their letter)."""
+    out, pos, i = [], 0, 0
+    while (m := pat.search(text, i)) is not None:
+        if m.end() > m.start() and word_bounded(text, m.start(), m.end()):
+            out.append(text[pos:m.start()])
+            pos = i = m.end()
+        else:
+            i = m.start() + 1
+    return "".join(out) + text[pos:]
 
 
 def _drop_phrases(text: str, phrases: list[str]) -> tuple[str, list[str]]:
     removed = []
     for p in phrases:
         if contains_phrase(text, p):
-            pat = re.compile(r"(?<!\w)" + re.escape(p).replace(r"\ ", r"[\s\-]+") + r"(?!\w)", re.IGNORECASE)
-            new = pat.sub("", text)
+            pat = re.compile(re.escape(p).replace(r"\ ", r"[\s\-]+"), re.IGNORECASE)
+            new = _cut_out(text, pat)
             if new != text:
                 removed.append(p)
                 text = new
@@ -50,7 +63,7 @@ def _dedupe_words(text: str, brand: str, lang: str, max_count: int = 2) -> str:
     for w in norm_text(brand).split():
         counts[w] = counts.get(w, 0) + 1
     for tok in rest.split():
-        key = norm_text(re.sub(r"[^\w\-]", "", tok))
+        key = norm_text(_NOT_WORD.sub("", tok))
         if key and key not in sw:
             counts[key] = counts.get(key, 0) + 1
             if counts[key] > max_count:

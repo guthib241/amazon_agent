@@ -1,0 +1,215 @@
+"""Read keyword files the seller downloaded by hand from Seller Central.
+
+Supported: Product Opportunity Explorer search-terms downloads, Brand Analytics Top Search Terms downloads,
+and any other list (CSV/XLSX with a keyword column, or a .txt with one keyword per line). Column names are
+matched loosely (several Seller Central interface languages), and metadata lines above the header are skipped.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..textutil import find_asins, norm_keyword, norm_text
+
+SUPPORTED = {".csv", ".tsv", ".txt", ".xlsx", ".xlsm"}
+
+TERM_HEADERS = {
+    "search term", "search terms", "search query", "customer search term", "keyword", "keywords", "keyword phrase",
+    "query", "search keyword", "suchbegriff", "suchanfrage", "terme de recherche", "requête de recherche",
+    "término de búsqueda", "termino de busqueda", "termine di ricerca", "termo de pesquisa", "zoekterm", "sökterm",
+    "wyszukiwane hasło", "arama terimi", "検索キーワード", "検索語句", "検索ワード", "検索用語", "कीवर्ड", "مصطلح البحث",
+}
+SFR_HINTS = ("search frequency rank", "frequency rank", "häufigkeitsrang", "rang de fréquence", "rango de frecuencia",
+             "classifica frequenza", "検索頻度ランク")
+VOLUME_HINTS = ("search volume", "suchvolumen", "volume de recherche", "volumen de búsqueda", "volume di ricerca",
+                "volume de pesquisa", "zoekvolume", "検索ボリューム")
+BRAND_HINTS = ("brand", "marke", "marque", "marca", "merk", "ブランド")
+
+
+@dataclass
+class KeywordRow:
+    term: str
+    norm: str
+    source: str              # poe | tst | other
+    file: str
+    volume: int | None = None
+    volume_window: str = ""
+    sfr: int | None = None
+    brands: list[str] = field(default_factory=list)
+    asins: list[str] = field(default_factory=list)
+
+
+@dataclass
+class MergedKeyword:
+    norm: str
+    term: str
+    sources: set[str] = field(default_factory=set)
+    volume: int | None = None
+    volume_window: str = ""
+    sfr: int | None = None
+    brands: set[str] = field(default_factory=set)
+    asins: set[str] = field(default_factory=set)
+    files: set[str] = field(default_factory=set)
+
+
+def _decode(data: bytes) -> str:
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16")
+    for enc in ("utf-8-sig", "cp1252"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("latin-1")
+
+
+def _read_rows(path: Path) -> list[list[str]]:
+    suffix = path.suffix.lower()
+    if suffix in (".xlsx", ".xlsm"):
+        from openpyxl import load_workbook
+
+        wb = load_workbook(path, read_only=True, data_only=True)
+        rows: list[list[str]] = []
+        try:
+            for ws in wb.worksheets:
+                for r in ws.iter_rows(values_only=True):
+                    rows.append(["" if v is None else str(v).strip() for v in r])
+                rows.append([])  # sheet break
+        finally:
+            wb.close()
+        return rows
+    text = _decode(path.read_bytes())
+    sample = "\n".join(text.splitlines()[:30])
+    delim = None
+    counts = {d: sample.count(d) for d in (",", ";", "\t", "|")}
+    best = max(counts, key=counts.get)
+    if counts[best] > 0:
+        delim = best
+    if delim is None:
+        return [[line.strip()] for line in text.splitlines()]
+    return [[c.strip() for c in row] for row in csv.reader(io.StringIO(text), delimiter=delim)]
+
+
+def _is_term_header(cell: str) -> bool:
+    return norm_text(cell).strip(" :") in TERM_HEADERS
+
+
+def _to_int(value: str) -> int | None:
+    v = (value or "").strip().lower().replace(" ", "").replace(" ", "")
+    if not v or v in ("-", "n/a", "na", "--"):
+        return None
+    m = re.fullmatch(r"([\d.,]+)\s*([km])?", v)
+    if m and m.group(2):
+        num = float(m.group(1).replace(",", "."))
+        return int(num * (1000 if m.group(2) == "k" else 1_000_000))
+    digits = re.sub(r"[^\d]", "", v.split(".")[0] if re.fullmatch(r"\d+\.\d{1,2}", v) else v)
+    return int(digits) if digits else None
+
+
+def _volume_priority(header: str) -> int:
+    h = norm_text(header)
+    for i, window in enumerate(("360", "180", "90", "30", "7")):
+        if window in h:
+            return i
+    return 9
+
+
+def parse_file(path: Path, source_hint: str = "other") -> tuple[list[KeywordRow], set[str]]:
+    """Return keyword rows and brand names seen in the file (from Top Search Terms brand columns)."""
+    rows = _read_rows(path)
+    header_idx = None
+    for i, row in enumerate(rows[:40]):
+        if any(_is_term_header(c) for c in row):
+            header_idx = i
+            break
+    out: list[KeywordRow] = []
+    brands_seen: set[str] = set()
+
+    if header_idx is None:
+        # Plain list: one keyword per line (first column).
+        for row in rows:
+            if row and row[0].strip():
+                term = row[0].strip()
+                n = norm_keyword(term)
+                if n and not find_asins(term):
+                    out.append(KeywordRow(term=term, norm=n, source=source_hint if source_hint != "tst" else "other",
+                                          file=path.name))
+        return out, brands_seen
+
+    header = rows[header_idx]
+    hnorm = [norm_text(h) for h in header]
+    term_col = next(i for i, h in enumerate(header) if _is_term_header(h))
+    sfr_col = next((i for i, h in enumerate(hnorm) if any(x in h for x in SFR_HINTS)), None)
+    vol_cols = [i for i, h in enumerate(hnorm)
+                if any(x in h for x in VOLUME_HINTS) and "growth" not in h and "%" not in h and "wachstum" not in h]
+    vol_col = min(vol_cols, key=lambda i: _volume_priority(header[i])) if vol_cols else None
+    brand_cols = [i for i, h in enumerate(hnorm) if any(x in h for x in BRAND_HINTS)]
+    asin_cols = [i for i, h in enumerate(hnorm) if "asin" in h]
+    source = "tst" if sfr_col is not None else ("poe" if vol_col is not None else source_hint)
+    window = ""
+    if vol_col is not None:
+        m = re.search(r"(\d+)\s*(day|tag|jour|día|giorn|日)", hnorm[vol_col])
+        window = f"{m.group(1)}d" if m else header[vol_col]
+
+    for row in rows[header_idx + 1:]:
+        if len(row) <= term_col:
+            continue
+        term = row[term_col].strip()
+        if not term or _is_term_header(term):
+            continue
+        n = norm_keyword(term)
+        if not n or find_asins(term) or len(n.split()) > 12 or not re.search(r"\w", n):
+            continue
+        brands = [row[i].strip() for i in brand_cols if i < len(row) and row[i].strip()]
+        asins = [row[i].strip() for i in asin_cols if i < len(row) and row[i].strip()]
+        brands_seen.update(b for b in brands if b not in ("-", "N/A"))
+        out.append(KeywordRow(
+            term=term, norm=n, source=source, file=path.name,
+            volume=_to_int(row[vol_col]) if vol_col is not None and vol_col < len(row) else None,
+            volume_window=window,
+            sfr=_to_int(row[sfr_col]) if sfr_col is not None and sfr_col < len(row) else None,
+            brands=brands, asins=asins,
+        ))
+    return out, brands_seen
+
+
+def raw_files(raw_dir: Path) -> list[Path]:
+    raw_dir = Path(raw_dir)
+    if not raw_dir.exists():
+        return []
+    return sorted(p for p in raw_dir.rglob("*")
+                  if p.is_file() and p.suffix.lower() in SUPPORTED and not p.name.startswith((".", "~$"))
+                  and p.name.upper() != "README.TXT")
+
+
+def import_all(raw_dir: Path) -> tuple[list[MergedKeyword], set[str], list[dict]]:
+    merged: dict[str, MergedKeyword] = {}
+    brands: set[str] = set()
+    files_info = []
+    for path in raw_files(raw_dir):
+        hint = {"poe": "poe", "top_search_terms": "tst"}.get(path.parent.name.lower(), "other")
+        try:
+            rows, seen = parse_file(path, hint)
+        except Exception as exc:  # a broken file must not stop the others
+            files_info.append({"file": str(path.relative_to(raw_dir)), "rows": 0, "error": str(exc)})
+            continue
+        brands |= seen
+        files_info.append({"file": str(path.relative_to(raw_dir)).replace("\\", "/"), "rows": len(rows),
+                           "type": rows[0].source if rows else hint})
+        for r in rows:
+            m = merged.get(r.norm)
+            if m is None:
+                m = merged[r.norm] = MergedKeyword(norm=r.norm, term=r.term)
+            m.sources.add(r.source)
+            m.files.add(r.file)
+            if r.volume is not None and (m.volume is None or r.volume > m.volume):
+                m.volume, m.volume_window = r.volume, r.volume_window
+            if r.sfr is not None and (m.sfr is None or r.sfr < m.sfr):
+                m.sfr = r.sfr
+            m.brands.update(r.brands)
+            m.asins.update(r.asins)
+    return sorted(merged.values(), key=lambda k: k.norm), brands, files_info

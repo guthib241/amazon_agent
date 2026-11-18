@@ -5,16 +5,25 @@ credentials*.json
 *.pem
 *.key
 
-# data (may contain account or licensed tool data)
+# data that stays on the PC (account data, Amazon downloads, AI cache, run state)
 data/raw/
 data/processed/
 data/products/*/raw/
+data/products/*/processed/
+data/state/
+data/cache/
+data/logs/
+data/reports/
+data/STOP
 
 # python
 __pycache__/
 *.pyc
 .venv/
 venv/
+*.egg-info/
+.pytest_cache/
 
 # os
 .DS_Store
+Thumbs.db

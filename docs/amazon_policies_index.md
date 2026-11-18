@@ -110,6 +110,7 @@ These apply to *you* as a seller, separately from Amazon's contract. Check the l
 | C12 | Use Amazon's name or badges in content | Image requirements, brand elements policy, IP policy | ⛔ No "Amazon's Choice", "#1", "Best Seller" or Amazon logos in images, titles or bullets. |
 | C13 | Put text aimed at AI assistants (Rufus / Alexa for Shopping) in listings | Product detail page rules (accurate, customer-facing content) | ⛔ Never. |
 | C14 | Sell in a new country | GPSR / EU rules / local laws, product safety and compliance | ⚠ Compliance check per store before listing. |
+| C15 | Send keyword text from Brand Analytics / Product Opportunity Explorer downloads to an outside AI model (Anthropic API) for relevance, grouping and writing | BSA confidentiality of Amazon information, SP-API Data Protection Policy (once SP-API data is used), Brand Analytics terms | ⚠ **Minimised and switchable.** The agent sends only keyword *text*, never search volumes, ranks, click or conversion shares, and never trains on it (C4). `LLM_SHARE_KEYWORD_TEXT=no` switches it off (word-overlap rules are used instead, with weaker results). Ask Seller Support in writing whether sending search-term text to an AI processor for your own listing work is allowed, and keep the answer. |
 
 ## 7. How to keep this current
 

@@ -1,0 +1,87 @@
+"""Seller approval, the listing version log, and launch metrics (the launch becomes its own case study)."""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+from typing import Callable
+
+from ..fsutil import append_csv_row, atomic_write_csv, atomic_write_text, read_csv_dicts, read_json
+from ..ledger import Ledger
+from ..textutil import utf8_len
+
+VERSIONS_HEADER = ["approved_on", "draft_version", "variant", "store", "title", "title_chars", "backend_bytes",
+                   "warnings", "reviewer_recommended", "model_main", "approved_by", "published_on", "notes"]
+METRICS_HEADER = ["date", "listing_version", "sessions", "page_views", "units_ordered", "conversion_pct", "rating",
+                  "review_count", "best_sellers_rank", "badge_seen_for_target_queries", "notes"]
+
+
+def approve_interactive(pdir: Path, product: str, version: str, ledger: Ledger,
+                        ask: Callable[[str], str] = input, say: Callable[[str], None] = print) -> bool:
+    vdir = pdir / "drafts" / version
+    data = read_json(vdir / "variants.json")
+    review = read_json(vdir / "review.json", None)
+    say(f"\nDraft {version} for {product} ({data['store']}). Full details: {vdir / 'REVIEW_ME.md'}\n")
+    for v in data["variants"]:
+        r = v["report"]
+        say(f"  {v['label']}: {v['title']}")
+        say(f"     {len(r['errors'])} errors, {len(r['warnings'])} warnings, status {v['status']}")
+    if review:
+        say(f"\n  Final review recommends: {review.get('recommended')}. {review.get('reason', '')}")
+    choice = ask("\nWhich variant do you approve? (A/B/C, Enter to cancel): ").strip().upper()
+    variant = next((v for v in data["variants"] if v["label"] == choice), None)
+    if variant is None:
+        say("Nothing approved.")
+        return False
+    if variant["report"]["errors"]:
+        say("This variant still breaks a rule and cannot be approved:")
+        for e in variant["report"]["errors"]:
+            say(f"  - {e['field']}: {e['message']}")
+        say("Fix the product card or wait for a new draft.")
+        return False
+    say("\n" + (vdir / f"variant_{choice}.txt").read_text(encoding="utf-8"))
+    confirm = ask(f"Type YES to approve variant {choice}: ").strip()
+    if confirm != "YES":
+        say("Not approved.")
+        return False
+    note = ask("Optional note for the log (Enter to skip): ").strip()
+    today = date.today().isoformat()
+    out = pdir / "drafts" / "approved" / f"{today}_{version}_{choice}.txt"
+    atomic_write_text(out, (vdir / f"variant_{choice}.txt").read_text(encoding="utf-8"))
+    append_csv_row(pdir / "log" / "listing_versions.csv", VERSIONS_HEADER, [
+        today, version, choice, data["store"], variant["title"], len(variant["title"]), utf8_len(variant["backend"]),
+        len(variant["report"]["warnings"]), (review or {}).get("recommended", ""), data.get("model_main", ""),
+        "seller (command line)", "", note,
+    ])
+    ledger.event("approved", f"{version} variant {choice}", product)
+    say(f"\nApproved. Paste-ready file: {out}")
+    say("This version of the agent does not write to Amazon. Paste it into Seller Central yourself, then run:")
+    say(f"  amazon_agent published {product}")
+    return True
+
+
+def mark_published(pdir: Path, product: str, ledger: Ledger, on: str | None = None) -> str:
+    path = pdir / "log" / "listing_versions.csv"
+    rows = read_csv_dicts(path)
+    if not rows:
+        raise ValueError("No approved listing yet.")
+    on = on or date.today().isoformat()
+    date.fromisoformat(on)
+    rows[-1]["published_on"] = on
+    atomic_write_csv(path, VERSIONS_HEADER, [[r.get(h, "") for h in VERSIONS_HEADER] for r in rows])
+    ledger.event("published", f"{rows[-1]['draft_version']} variant {rows[-1]['variant']} live on {on}", product)
+    return f"{rows[-1]['draft_version']} {rows[-1]['variant']} marked as published on {on}"
+
+
+def record_metrics(pdir: Path, product: str, ledger: Ledger,
+                   ask: Callable[[str], str] = input, say: Callable[[str], None] = print) -> None:
+    rows = read_csv_dicts(pdir / "log" / "listing_versions.csv")
+    current = f"{rows[-1]['draft_version']}{rows[-1]['variant']}" if rows else ""
+    say("Enter numbers from Seller Central > Reports > Business Reports (press Enter to skip any).")
+    values = [ask(f"Date [{date.today().isoformat()}]: ").strip() or date.today().isoformat(), current]
+    for label in METRICS_HEADER[2:-1]:
+        values.append(ask(f"{label.replace('_', ' ')}: ").strip())
+    values.append(ask("notes: ").strip())
+    append_csv_row(pdir / "log" / "metrics.csv", METRICS_HEADER, values)
+    ledger.event("metrics", f"metrics recorded for {values[0]}", product)
+    say(f"Saved to {pdir / 'log' / 'metrics.csv'}")

@@ -1,0 +1,10 @@
+# Copy to config/store_overrides.yaml to correct a store's limits for your category.
+# Use the numbers Seller Central shows for your product type (or the Product Type Definitions API later).
+# Keys: title_max_chars, backend_max_bytes, bullets_max, bullet_max_chars, bullet_soft_chars,
+#       item_highlights_max_chars, description_max_chars
+#
+# Example (store code or domain):
+# AE:
+#   title_max_chars: 150
+# amazon.co.jp:
+#   backend_max_bytes: 499

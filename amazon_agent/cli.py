@@ -1,0 +1,337 @@
+"""Command line: python -m amazon_agent <command>. Run with no command for help."""
+
+from __future__ import annotations
+
+import argparse
+import platform
+import subprocess
+import sys
+from pathlib import Path
+
+from . import __version__, ai_tasks
+from .config import ConfigError, HARD_CEILING_USD, load_settings
+from .crossproduct import overlap_report
+from .fsutil import AlreadyRunning, SingleInstanceLock, atomic_write_json, atomic_write_text, read_json
+from .ledger import Ledger
+from .listing.approve import approve_interactive, mark_published, record_metrics
+from .llm import LLM, LLMError
+from .llm import pricing
+from .logs import setup_logging
+from .pipeline import STEP_NAMES, Ctx, latest_version, list_products, run_all
+from .product.card import facts_hash, load_card, save_card, writer_facts
+from .product.intake import confirm_seeds, run_intake
+from .stores import rules_for
+
+
+def _console_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
+def _setup(args):
+    settings = load_settings()
+    settings.ensure_dirs()
+    setup_logging(settings.logs_dir, console=not getattr(args, "unattended", False))
+    ledger = Ledger(settings.ledger_path)
+    llm = LLM(settings, ledger)
+    return settings, ledger, llm
+
+
+def _product_arg(settings, slug: str) -> str:
+    products = list_products(settings)
+    if slug in products:
+        return slug
+    matches = [p for p in products if p.startswith(slug)]
+    if len(matches) == 1:
+        return matches[0]
+    raise SystemExit(f"Unknown product '{slug}'. Products: {', '.join(products) or 'none yet (run: new)'}")
+
+
+def cmd_new(args):
+    settings, ledger, llm = _setup(args)
+    notes = Path(args.notes_file).read_text(encoding="utf-8") if args.notes_file else None
+    with SingleInstanceLock(settings.state_dir / "agent.lock"):
+        slug = run_intake(settings.products_dir, llm, notes=notes)
+    if slug:
+        ledger.event("product_added", "product card saved", slug)
+        print(f"\nNext: python -m amazon_agent run {slug}")
+
+
+def cmd_seeds(args):
+    settings, ledger, llm = _setup(args)
+    slug = _product_arg(settings, args.product)
+    pdir = settings.products_dir / slug
+    card = load_card(pdir)
+    with SingleInstanceLock(settings.state_dir / "agent.lock"):
+        saved = read_json(pdir / "processed" / "seed_suggestions.json", {}) or {}
+        if saved.get("facts_hash") != facts_hash(card) or not saved.get("seeds"):
+            if not llm.available:
+                print("No AI key: type your own seed terms.")
+                saved = {"seeds": []}
+            else:
+                print("Asking the AI model for seed terms...")
+                seeds = ai_tasks.propose_seeds(llm, writer_facts(card), rules_for(card["store"], settings.store_overrides_path),
+                                               card["language"], slug)
+                saved = {"facts_hash": facts_hash(card), "seeds": seeds}
+                atomic_write_json(pdir / "processed" / "seed_suggestions.json", saved)
+        kept = confirm_seeds(card, saved["seeds"])
+        if not kept:
+            print("No seed terms kept; nothing saved.")
+            return
+        card["seed_words"] = kept
+        save_card(pdir, card)
+    ledger.event("seeds_confirmed", f"{len(kept)} seed terms", slug)
+    print(f"Saved {len(kept)} seed terms. Next: python -m amazon_agent run {slug}  (it writes DOWNLOAD_CHECKLIST.txt)")
+
+
+def cmd_run(args):
+    settings, ledger, llm = _setup(args)
+    products = None
+    if args.product:
+        products = [_product_arg(settings, args.product)]
+    say = (lambda m: None) if args.unattended else print
+    try:
+        results = run_all(settings, ledger, llm, products, mode="scheduled" if args.unattended else "manual", say=say)
+    except AlreadyRunning as exc:
+        if not args.unattended:
+            print(exc)
+        return 0
+    if not args.unattended:
+        if not results:
+            print("No products yet. Add one with: python -m amazon_agent new")
+        print(f"\nStatus file: {settings.reports_dir / 'STATUS.md'}")
+    return 0
+
+
+def cmd_status(args):
+    settings, ledger, _ = _setup(args)
+    products = [_product_arg(settings, args.product)] if args.product else list_products(settings)
+    if not products:
+        print("No products yet. Add one with: python -m amazon_agent new")
+    for slug in products:
+        card = load_card(settings.products_dir / slug)
+        print(f"\n{slug}  ({card['brand']} | {card['store']} | {card['language']})")
+        rows = {r.step: r for r in ledger.steps_for(slug)}
+        for name in STEP_NAMES:
+            r = rows.get(name)
+            if r:
+                print(f"  {name:10s} {r.status:12s} {r.message or ''}")
+            else:
+                print(f"  {name:10s} {'not started':12s}")
+    _print_budget(settings, ledger, short=True)
+
+
+def _print_budget(settings, ledger, short=False):
+    total, day = ledger.committed_total(), ledger.committed_day()
+    print(f"\nAI spending: ${total:.4f} of ${settings.budget_total_usd:.2f} limit "
+          f"(${settings.budget_total_usd - total:.4f} left); today ${day:.4f} of ${settings.budget_daily_usd:.2f}.")
+    if short:
+        return
+    print(f"Models: fast={settings.model_fast}  main={settings.model_main}  strong={settings.model_strong or 'off'}")
+    print("\nBy model:")
+    for r in ledger.spending_by_model():
+        print(f"  {r['model']:20s} ${r['usd'] or 0:.4f}  calls={r['calls']} (cache hits {r['cache_hits']})  "
+              f"tokens in={r['input_tokens'] or 0} out={r['output_tokens'] or 0}")
+    print("\nBy product:")
+    for r in ledger.spending_by_product():
+        print(f"  {r['product']:30s} ${r['usd'] or 0:.4f}  calls={r['calls']}")
+
+
+def cmd_budget(args):
+    settings, ledger, _ = _setup(args)
+    _print_budget(settings, ledger)
+    print(f"\nThe limit can never be set above ${HARD_CEILING_USD:.0f}. Keep auto-reload OFF in the Claude Console so "
+          "the account itself also stops at its credit.")
+
+
+def cmd_approve(args):
+    settings, ledger, _ = _setup(args)
+    slug = _product_arg(settings, args.product)
+    pdir = settings.products_dir / slug
+    version = latest_version(pdir)
+    if not version:
+        raise SystemExit("No draft yet. Run: python -m amazon_agent run " + slug)
+    with SingleInstanceLock(settings.state_dir / "agent.lock"):
+        approve_interactive(pdir, slug, version, ledger)
+
+
+def cmd_published(args):
+    settings, ledger, _ = _setup(args)
+    slug = _product_arg(settings, args.product)
+    print(mark_published(settings.products_dir / slug, slug, ledger, args.date))
+
+
+def cmd_metrics(args):
+    settings, ledger, _ = _setup(args)
+    slug = _product_arg(settings, args.product)
+    record_metrics(settings.products_dir / slug, slug, ledger)
+
+
+def cmd_overlap(args):
+    settings, _, _ = _setup(args)
+    path, warnings = overlap_report(settings)
+    for w in warnings or ["No conflicts between your products."]:
+        print(w)
+    print(f"Report: {path}")
+
+
+def cmd_pause(args):
+    settings, ledger, _ = _setup(args)
+    atomic_write_text(settings.stop_file, "Delete this file (or run: python -m amazon_agent resume) to let the agent continue.\n")
+    ledger.event("paused", "seller paused the agent")
+    print("Paused. The agent stops at the next safe point and will not start new work until you run: resume")
+
+
+def cmd_resume(args):
+    settings, ledger, _ = _setup(args)
+    if settings.stop_file.exists():
+        settings.stop_file.unlink()
+    ledger.event("resumed", "seller resumed the agent")
+    print("Resumed.")
+
+
+def cmd_retry(args):
+    settings, ledger, _ = _setup(args)
+    slug = _product_arg(settings, args.product)
+    if args.step and args.step not in STEP_NAMES:
+        raise SystemExit(f"Unknown step. Steps: {', '.join(STEP_NAMES)}")
+    ledger.reset_steps(slug, args.step)
+    print(f"Reset {'step ' + args.step if args.step else 'all steps'} for {slug}. Run: python -m amazon_agent run {slug}")
+
+
+def cmd_list(args):
+    settings, _, _ = _setup(args)
+    for slug in list_products(settings):
+        c = load_card(settings.products_dir / slug)
+        print(f"{slug:30s} {c['brand']} | {c['store']} | {c['product_name']}")
+
+
+def cmd_doctor(args):
+    ok = True
+    print(f"amazon_agent {__version__} on Python {platform.python_version()} ({platform.system()})")
+    if sys.version_info < (3, 11):
+        print("  [X] Python 3.11 or newer is needed")
+        ok = False
+    try:
+        settings = load_settings()
+    except ConfigError as exc:
+        print(f"  [X] settings: {exc}")
+        return 1
+    settings.ensure_dirs()
+    env = settings.root / ".env"
+    print(f"  [{'OK' if env.exists() else '!'}] .env file {'found' if env.exists() else 'missing (copy .env.example to .env)'}")
+    print(f"  [{'OK' if settings.api_key else '!'}] AI key {'set' if settings.api_key else 'not set (LLM_API_KEY)'}")
+    for tier, m in (("fast", settings.model_fast), ("main", settings.model_main), ("strong", settings.model_strong)):
+        if not m:
+            print(f"  [OK] {tier} model: off")
+            continue
+        try:
+            p = pricing.price_for(m, 0)
+            print(f"  [OK] {tier} model: {m} (${p.input}/${p.output} per million tokens)")
+        except pricing.UnknownModelPrice as exc:
+            print(f"  [X] {exc}")
+            ok = False
+    print(f"  [OK] budget: ${settings.budget_total_usd:.2f} total (hard ceiling ${HARD_CEILING_USD:.0f}), "
+          f"${settings.budget_daily_usd:.2f} per day")
+    print(f"  [OK] data folder: {settings.data_dir}")
+    print(f"  [{'!' if settings.stop_file.exists() else 'OK'}] {'PAUSED (STOP file)' if settings.stop_file.exists() else 'not paused'}")
+    if platform.system() == "Windows":
+        r = subprocess.run(["schtasks", "/Query", "/TN", "amazon_agent"], capture_output=True, text=True)
+        print(f"  [{'OK' if r.returncode == 0 else '!'}] Windows scheduled task "
+              f"{'installed' if r.returncode == 0 else 'not installed (run scripts\\install_windows_task.bat)'}")
+    if args.ping:
+        _, ledger, llm = _setup(args)
+        try:
+            from .llm.schema import STR, obj
+            llm.json(tier="fast", purpose="doctor_ping", system="Reply with the word ok.", user="Say ok.",
+                     schema=obj({"answer": STR}), max_tokens=200, effort="low")
+            print("  [OK] AI model answered (cost well under $0.001)")
+        except LLMError as exc:
+            print(f"  [X] AI model: {exc}")
+            ok = False
+    return 0 if ok else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="amazon_agent", description="Keyword research and brand-first listing drafts "
+                                "for your own Amazon products. Reads only files you download; never writes to Amazon.")
+    sub = p.add_subparsers(dest="cmd")
+
+    s = sub.add_parser("new", help="add a product (the agent asks you about it)")
+    s.add_argument("--notes-file", help="text file with your product notes instead of pasting")
+    s.set_defaults(func=cmd_new)
+
+    s = sub.add_parser("seeds", help="confirm seed search terms for a product")
+    s.add_argument("product")
+    s.set_defaults(func=cmd_seeds)
+
+    s = sub.add_parser("run", help="run the pipeline (all products, or one)")
+    s.add_argument("product", nargs="?")
+    s.add_argument("--all", action="store_true", help="all products (default when no product is given)")
+    s.add_argument("--unattended", action="store_true", help="scheduled mode: never asks questions")
+    s.set_defaults(func=cmd_run)
+
+    s = sub.add_parser("status", help="show progress per product and AI spending")
+    s.add_argument("product", nargs="?")
+    s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser("approve", help="review the latest draft and approve one variant")
+    s.add_argument("product")
+    s.set_defaults(func=cmd_approve)
+
+    s = sub.add_parser("published", help="record the date you pasted the approved listing into Seller Central")
+    s.add_argument("product")
+    s.add_argument("--date", help="YYYY-MM-DD (default today)")
+    s.set_defaults(func=cmd_published)
+
+    s = sub.add_parser("metrics", help="record sessions, units, rating... for the case-study log")
+    s.add_argument("product")
+    s.set_defaults(func=cmd_metrics)
+
+    sub.add_parser("overlap", help="check your products don't compete for the same keywords").set_defaults(func=cmd_overlap)
+    sub.add_parser("budget", help="AI spending details").set_defaults(func=cmd_budget)
+    sub.add_parser("pause", help="stop all work at the next safe point").set_defaults(func=cmd_pause)
+    sub.add_parser("resume", help="allow work again after pause").set_defaults(func=cmd_resume)
+    sub.add_parser("list", help="list products").set_defaults(func=cmd_list)
+
+    s = sub.add_parser("retry", help="reset failed steps after you fixed the cause")
+    s.add_argument("product")
+    s.add_argument("--step", choices=STEP_NAMES)
+    s.set_defaults(func=cmd_retry)
+
+    s = sub.add_parser("doctor", help="check the setup")
+    s.add_argument("--ping", action="store_true", help="also send one tiny test call to the AI model")
+    s.set_defaults(func=cmd_doctor)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    _console_utf8()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 0
+    try:
+        return int(args.func(args) or 0)
+    except ConfigError as exc:
+        print(f"Setting problem: {exc}")
+        return 2
+    except AlreadyRunning as exc:
+        print(exc)
+        return 3
+    except EOFError:
+        print("\nInput ended before the questions were finished. Nothing was saved from this step.")
+        return 4
+    except KeyboardInterrupt:
+        print("\nStopped. Everything finished so far is saved; the next run continues from here.")
+        return 130
+    except Exception as exc:  # overnight runs have no console: make sure it lands in data/logs/agent.log
+        import logging
+
+        logging.getLogger("amazon_agent").exception("unexpected error")
+        print(f"Unexpected error: {exc}. Details in data/logs/agent.log. Finished work is saved.")
+        return 1

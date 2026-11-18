@@ -29,38 +29,64 @@ Full plan: `docs/plan.md`.
 | 4. Write with approval | Publish approved listings, standard review requests | Yes, approved writes only |
 | 5. Tuning loop | One change at a time, A/B tests when eligible | Yes |
 
+## Use it on your Windows PC
+
+1. Install Python 3.11+ from python.org (tick "Add python.exe to PATH").
+2. Download this repository and double-click `scripts\setup_windows.bat`. It creates `.venv`, installs packages and opens `.env` in Notepad.
+3. In `.env`, paste your Anthropic API key after `LLM_API_KEY=` and save. Keep **auto-reload off** in the Claude Console. Check: `agent.bat doctor --ping`.
+4. Add a product: `agent.bat new`. The agent asks for the brand, the store (it never assumes one), the language, and your product notes, then shows the product card for you to check.
+5. `agent.bat run`. The agent proposes seed terms; confirm them with `agent.bat seeds <product>`. It then writes `DOWNLOAD_CHECKLIST.txt` in the product folder.
+6. Download the Product Opportunity Explorer and Top Search Terms files by hand into the product's `raw\poe\` and `raw\top_search_terms\` folders, then `agent.bat run` again (or let the nightly run do it).
+7. Read `drafts\v001\REVIEW_ME.md`, then `agent.bat approve <product>`. Paste the approved text into Seller Central yourself, then `agent.bat published <product>`.
+8. Optional: `scripts\install_windows_task.bat` runs the agent every night at 02:30 and after you log on. It catches up on missed runs and continues where it stopped.
+
+Other commands: `status`, `budget`, `pause`, `resume`, `retry <product>`, `overlap`, `metrics <product>`, `list`. Progress: `data\reports\STATUS.md`. Log: `data\logs\agent.log`.
+
+### AI model and spending (seller's rules)
+
+| Job | Model | Why |
+|---|---|---|
+| Relevance of hundreds of keywords, intent groups | Haiku 5.5 | cheap, high volume |
+| Product card from notes, seed terms, 3 listing variants, first repairs | Sonnet 5.5 | writing quality |
+| Last-chance repair, final review of the 3 drafts | Opus 5.5 | only for hard cases |
+| Fable, Mythos | **blocked** | the agent refuses these model names |
+
+- **Hard ceiling $100:** before every call the agent books the call's worst-case cost. If total spending would pass $100 (or the daily limit, default $10), the call is never sent. No setting can raise the ceiling above $100.
+- Every answer is cached on disk, so a restart or re-run never pays twice. `agent.bat budget` shows spending by model and product.
+- Only keyword **text** is sent to the AI model, never volumes or ranks (concern C15 in `docs/amazon_policies_index.md`).
+
 ## Folder layout
 
 ```
 amazon_agent/
-├── README.md              this file
-├── CLAUDE.md              context for Claude Code sessions
-├── .gitignore             keeps credentials and raw data out of git
-├── docs/
-│   ├── compliance_rules.md  hard rules the agent must follow
-│   ├── amazon_policies_index.md  every Amazon agreement/policy/law with official links + concerns map
-│   └── plan.md              phase-by-phase build plan
-├── research/
-│   ├── 01_keywords_listing_cosmo_rufus.md    research report 1
-│   ├── 02_worldwide_marketplaces.md          research report 2
-│   ├── 03_country_neutral_round.md           research report 3
-│   ├── 04_amazons_choice.md                  research report 4 + badge plan
-│   ├── 05_seller_experiences.md              research report 5 (firsthand numbers)
-│   └── sources_all.md                        every link used so far
+├── README.md, CLAUDE.md, .env.example, requirements.txt, pyproject.toml
+├── agent.bat                  shortcut: agent.bat <command>
+├── amazon_agent/              the agent (Python package)
+│   ├── cli.py                 commands
+│   ├── pipeline.py            per-product steps with resume
+│   ├── ledger.py              SQLite progress ledger, AI spending, audit events, Amazon outbox (phase 4)
+│   ├── config.py              settings, allowed models, $100 ceiling
+│   ├── llm/                   AI client (budget guard, cache, retries), prices
+│   ├── ai_tasks.py            every AI instruction and answer format
+│   ├── stores.py              23 stores: title limits, backend bytes, languages
+│   ├── product/               product card, intake wizard
+│   ├── keywords/              importers (POE, Top Search Terms, lists), relevance, scoring, groups, backend packing
+│   ├── listing/               rule checker, writer + repair ladder, export, approval and logs
+│   └── crossproduct.py        your own products competing for one keyword
+├── scripts/                   Windows setup and scheduled task
+├── config/                    store_overrides.example.yaml
+├── tests/                     tests with a fake AI model (pytest)
+├── docs/                      compliance rules, policies index (C1-C15), plan
+├── research/                  research reports 1-5 and all sources
 └── data/
-    ├── raw/               put tool exports here (ignored by git)
-    ├── products/          one folder per product (card, downloads, drafts, log)
-    └── templates/         product_card.yaml, badge_watch.csv
+    ├── templates/             product_card.yaml, badge_watch.csv
+    └── products/<product>/    product_card.yaml, raw/ (your downloads), processed/, drafts/, log/
 ```
 
 ## Status
 
-- [x] Research 1: keyword methods, listing rules, COSMO, Rufus, compliance
-- [x] Research 2: all 23 Amazon marketplaces worldwide (rules, APIs, compliance)
-- [x] Research 3: country-neutral rerun (seller experience, marketplace choice, methods, automation)
-- [x] Research 4: Amazon's Choice: how it is awarded, legitimate plan, badge_watch template
-- [x] Research 5: firsthand seller stories with numbers (Amazon forums, independent forums)
+- [x] Research 1-5, policies index, compliance rules
+- [x] Version 0.1 of the agent (phase 1, offline brain): intake, seed terms, importers, relevance, scoring, intent groups, brand-first writer with 3 variants, rule checker with repair ladder, Opus review, approval, version and metrics logs, cross-product check, resume after restart, $100 hard cap, Windows scheduled task
 - [ ] Gap: Reddit is blocked in the research environment; non-English firsthand posts with numbers are scarce
-- [ ] Keyword merger and scorer
-- [ ] Listing draft generator and validator
-- [ ] SP-API integration
+- [ ] Phase 3: SP-API read-only (Top Search Terms, SQP, Product Type Definitions limits, weekly scorecard)
+- [ ] Phase 4: publish approved listings through the Listings Items API (outbox already in the ledger)

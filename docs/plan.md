@@ -38,6 +38,10 @@
 - On launch day, check by hand (logged out, incognito, look only) that the product shows up for each target query.
 - The ad plan stays parked. Before turning it on later, check Ads API eligibility (concern C1 in `amazon_policies_index.md`).
 
+## Built so far (version 0.1, 18 Nov 2026)
+
+Phase 1 is built: see README "Use it on your Windows PC". Option B is used: Haiku 5.5 for keyword relevance and grouping, Sonnet 5.5 for writing, Opus 5.5 only for the last repair attempt and the final review. Fable is blocked. A hard $100 ceiling (plus a $10 daily limit) is enforced before every AI call. The agent runs from the Windows Task Scheduler every night and at log-on, and resumes after restarts.
+
 ## Build phases
 
 | Phase | What happens | Touches Amazon? |

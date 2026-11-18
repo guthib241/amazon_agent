@@ -23,6 +23,17 @@ This project builds `amazon_agent`, a keyword research and listing optimisation 
 - Use Amazon data at inference time only (scoring, clustering, prompts). Never train or fine-tune models on it (reported BSA Section 4.2).
 - Amazon's Choice status is never scraped; it comes from the seller's manual `data/templates/badge_watch.csv`.
 
+## AI model rules (seller's instructions)
+
+- Allowed models: Haiku, Sonnet, Opus only. Fable and Mythos are refused in code (`config.check_model_allowed`).
+- Opus only for hard cases: last repair attempt and the final review of drafts.
+- Never spend more than $100 on the AI model: `HARD_CEILING_USD` in `config.py`; every call reserves its worst-case cost in the ledger before it is sent. Do not weaken this.
+- Send only keyword text to the AI model, never volumes, ranks or shares (concern C15).
+
+## Code map
+
+`amazon_agent/cli.py` commands, `pipeline.py` steps + resume, `ledger.py` SQLite state and spending, `llm/` client and prices, `ai_tasks.py` prompts and schemas, `stores.py` per-store limits, `product/` card + intake, `keywords/` importers and brain, `listing/` rules, writer, export, approval. Tests use `tests/fakes.py` (no network). Run `python -m pytest`.
+
 ## Tech defaults
 
 - Python 3.11+

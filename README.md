@@ -8,6 +8,11 @@ A rule-compliant agent that finds the best keywords for an Amazon product, draft
 2. **Write the listing**: title (75 chars), Item Highlights (125 chars), bullets, backend search terms, attributes.
 3. **Test and tune**: a human runs A/B tests in Manage Your Experiments, the agent reads the results and proposes the next round. Later, read Brand Analytics through SP-API.
 
+## Not decided yet
+
+- Seller's country and target marketplace(s): **not given**. The agent must take the marketplace as a setting and never assume one.
+- Product: not given yet.
+
 ## Phases
 
 | Phase | What happens | Touches Amazon? |
@@ -29,19 +34,18 @@ amazon_agent/
 │   ├── compliance_rules.md  hard rules the agent must follow
 │   └── plan.md              phase-by-phase build plan
 ├── research/
-│   ├── 01_india_us_keywords_cosmo_rufus.md   research report 1 (summary)
+│   ├── 01_keywords_listing_cosmo_rufus.md    research report 1
 │   ├── 02_worldwide_marketplaces.md          research report 2
 │   └── sources_all.md                        every link used so far
-├── Amazon New-Product Launch_ ... (2026).md  research report 1 (full original upload)
 └── data/
     └── raw/               put tool exports here (ignored by git)
 ```
 
 ## Status
 
-- [x] Research 1: keyword methods, listing rules, COSMO, Rufus, compliance (amazon.in + amazon.com)
-- [x] Research 2: all 23 Amazon marketplaces worldwide (rules, APIs, compliance, first-market choice)
-- [ ] Research 3: Reddit, Quora and non-English seller communities (gap in research 1 and 2)
+- [x] Research 1: keyword methods, listing rules, COSMO, Rufus, compliance
+- [x] Research 2: all 23 Amazon marketplaces worldwide (rules, APIs, compliance)
+- [ ] Research 3: country-neutral rerun, choosing a marketplace, Reddit/Quora/community evidence
 - [ ] Keyword merger and scorer
 - [ ] Listing draft generator and validator
 - [ ] SP-API integration

@@ -83,9 +83,6 @@ Titles cited without URLs: RevenueGeeks "7 Best Amazon Keyword Research Tools fo
 - https://sellercentral.amazon.com/seller-forums/discussions/t/5c949e2089ed6a600624b260df4b4fd7 (early MYE eligibility)
 - https://sellercentral.amazon.com/seller-forums/discussions/t/2407858a-1ef8-4580-bd05-38ba9a167300 (MYE 8–10 weeks)
 - https://sellercentral.amazon.com/seller-forums/discussions/t/8c4de7d44366c487accfeddee01bb7dd (Experiment to Significance)
-- https://sellercentral.amazon.in/seller-forums/discussions/t/186bd943f147d0a083f9f8e573312558 (Vine fee/promo, India)
-- https://sellercentral.amazon.in/seller-forums/discussions/t/f43d529a-a03e-4013-b561-6eff061eb418 (Brand Referral Bonus thread)
-- https://sellercentral.amazon.in/seller-forums/discussions/t/c1b68e10-98d6-42da-915f-2ce5fd68cb7a
 - https://sellercentral.amazon.com/seller-forums/discussions/t/397c755eb03e87317c5b769f08854eb5 (Brand Referral Bonus launch)
 - https://sell.amazon.com/blog/brand-referral-bonus
 - https://m.media-amazon.com/images/G/01/BX_Marketing/2023/Guide_MYE_Best_Practice_Guide_04a.pdf (MYE best-practice guide)
@@ -105,18 +102,11 @@ Titles cited without URLs: RevenueGeeks "7 Best Amazon Keyword Research Tools fo
 - https://aws.amazon.com/blogs/machine-learning/scaling-rufus-the-amazon-generative-ai-powered-conversational-shopping-assistant-with-over-80000-aws-inferentia-and-aws-trainium-chips-for-prime-day
 - https://www.aboutamazon.com/news/retail/amazon-rufus
 - https://www.aboutamazon.com/news/retail/amazon-rufus-ai-assistant-personalized-shopping-features
-- https://www.aboutamazon.in/news/retail/rufus-ai-shopping-assistant-launch-in-india
 
 ### Research (peer-reviewed / academic)
 - https://cdn.amazon.science/19/5d/bde30d0d4019be6421e79e50cda9/cosmo-paper.pdf (COSMO, SIGMOD-Companion '24, doi 10.1145/3626246.3653398)
 - http://home.cse.ust.hk/~yqsong/papers/FolkScope-COSMO-YangqiuSong-Final.pdf
 - https://speakerdeck.com/ynakano/cosmo-commonsense-knowledge-generation-by-llm-at-amazon
-
-### News (India Rufus)
-- https://yourstory.com/2024/08/amazon-genai-conversational-shopping-assistant-available-india
-- https://inc42.com/buzz/amazon-rolls-out-ai-shopping-assistant-rufus-in-beta-mode-in-india/
-- https://www.fibre2fashion.com/news/company-news/amazon/amazon-introduces-conversational-shopping-assistant-rufus-in-india-297660-newsdetails.htm
-- https://www.aibase.com/news/11316
 
 ### Tool vendors and pricing roundups (vendor/marketing)
 - https://www.deltologic.com/blog/top-10-mcp-servers-amazon-sellers-2026-ranked
@@ -164,9 +154,6 @@ Titles cited without URLs: RevenueGeeks "7 Best Amazon Keyword Research Tools fo
 - https://www.vozai.net/en/ads-copy/amazon-ai-agent-policy-2026-compliance/
 - https://myamazonguy.com/news/the-amazon-75-character-title-limit-starts-july-27/
 - https://www.zentail.com/blog/amazon-is-cutting-product-titles-to-75-characters-heres-what-sellers-need-to-know
-- https://sellerio.in/blog/amazon-in-75-character-title-limit-july-2026
-- https://amancentral.com/mobile-first-amazon-listings-what-indian-shoppers-see-on-a-6-inch-screen/
-- https://amancentral.com/amazon-backend-search-terms-the-200-bytes-most-indian-sellers-waste/
 - https://www.hrlinfotechs.com/blog/amazon-75-character-title-limit-optimization-2026/
 - https://keywords.am/blog/amazon-character-limits/
 - https://wisepim.com/guides/amazon-title-character-limit
@@ -197,7 +184,6 @@ Titles cited without URLs: RevenueGeeks "7 Best Amazon Keyword Research Tools fo
 - https://sell.amazon.com/global-selling/middle-east
 - https://sell.amazon.com/global-selling/usa-to-international
 - https://globalselling.amazon.com/en/news/news-brand-201105
-- https://sell.amazon.in/grow-your-business/amazon-global-selling/how-it-works (Amazon Global Selling India)
 - https://m.media-amazon.com/images/G/02/Sell/Guides/HowtostartsellingonAmazonAE-May2022-OPj14nxYMiYRB3mC.pdf (UAE seller guide)
 - https://sellercentral.amazon.co.uk/seller-forums/discussions/t/8a2dfc1c-2091-40d1-816b-457a68265b01 (UK: BSA/Agent Policy notice)
 - https://sellercentral.amazon.com/seller-forums/discussions/t/145b6d0f-999c-4555-896c-c694bda2e470
@@ -267,16 +253,10 @@ Titles cited without URLs: RevenueGeeks "7 Best Amazon Keyword Research Tools fo
 - https://profasee.com/blog/amazon-ai-agent-policy-what-sellers-need-to-know/
 - https://www.quickprepmedia.com/en/blog/amazon-ai-agent-policy-march-2026/
 
-### Global selling, India exports, translation (secondary)
-- https://uglycreatives.com/sell-on-amazon-uae-from-india/
-- https://uglycreatives.com/sell-on-amazon-saudi-arabia-from-india/
+### Global selling and translation (secondary)
 - https://www.sellersprite.com/en/blog/amazon-fba-international-expansion-2026
-- https://sellenvo.com/guides/amazon-global-selling-india/
 - https://keywords.am/blog/amazon-listing-translation/
 - https://chatscontrol.com/blog/amazon-product-listing-translation-de-fr-es-it
 - https://aitoolpost.com/store-ops/best-ai-tools-for-amazon-international-marketplace-expansion/
 - https://sageseller.com/blog/amazon-sell-globally-program-how/
 - https://sellersumbrella.com/post/amazon-international-expansion (Germany-first anecdote)
-- https://www.purshology.com/2026/07/how-to-start-amazon-global-selling-from-india-export-guide-2026/
-- https://www.outlookbusiness.com/news/amazon-crosses-20-billion-in-exports-from-india-sets-80-billion-target-by-2030
-- https://www.iidtescala.com/amazon-global-selling-india

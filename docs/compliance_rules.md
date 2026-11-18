@@ -5,7 +5,7 @@ Based on research 1. These summarise public sources and Amazon forum posts; they
 ## The agent must NEVER
 
 1. Log in to or click through Seller Central with a browser bot, or store the Seller Central password.
-2. Scrape amazon.in / amazon.com search results, autocomplete, product pages or reviews.
+2. Scrape any Amazon store's search results, autocomplete, product pages or reviews.
 3. Scrape or bot-login to Helium 10, Jungle Scout or any other tool (Helium 10's terms forbid automated access to its site).
 4. Bypass CAPTCHAs, rate limits or any access control.
 5. Use Amazon data to train or reverse-engineer AI models (2026 BSA update).
@@ -30,16 +30,16 @@ Based on research 1. These summarise public sources and Amazon forum posts; they
 |---|---|
 | Title | ≤ 75 characters incl. spaces (non-media, since 27 Jul 2026) in all stores **except Saudi Arabia, Egypt, Türkiye and UAE** (older style-guide limits there). Read the per-store limit from the Product Type Definitions API rather than hard-coding. No `! $ ? _ { } ^ ¬ ¦` unless part of the brand name. No word more than twice. |
 | Item Highlights | ≤ 125 characters; only unlocked when title ≤ 75. Don't repeat title words. |
-| Backend search terms | amazon.in < 200 bytes; amazon.com and most others < 250 bytes; Japan 500. Over the limit = the whole field is ignored. Count UTF-8 bytes (Devanagari is 3 bytes per character). |
+| Backend search terms | Most stores < 250 bytes; Japan 500; India 200 (per-store table in research 2). Over the limit = the whole field is ignored. Count UTF-8 bytes (accented Latin and Arabic 2 bytes, Japanese and Devanagari 3 bytes per character). |
 | Bullets | Follow the category style guide (usually 5). |
 | Main image | White background, product about 85% of frame, no added text or logos. Verify current pixel minimums in Seller Central. |
 
-## Selling outside India (from research 2)
+## Rules that differ by region (from research 2)
 
 - EU stores: no sale without an EU Responsible Person, GPSR safety info in the local language, and EPR registration where required (DE, FR). Never use a fake or virtual Responsible Person address.
 - UAE / Saudi Arabia: English listings allowed; Arabic usually required on the physical product label.
 - Translated listings (Build International Listings) are drafts only. Keywords must be researched per store.
-- SP-API: one authorisation per region (NA / EU / FE). India, UAE and Saudi Arabia use the EU endpoint. Brand Analytics requests cover one marketplace each.
+- SP-API: one authorisation per region (NA / EU / FE). The EU endpoint also serves the Middle East, Türkiye, South Africa and India. Brand Analytics requests cover one marketplace each.
 
 ## Allowed manual steps by the seller
 

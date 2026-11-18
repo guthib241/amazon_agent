@@ -1,6 +1,6 @@
-# Research 1: Keyword Research, Listing Design, COSMO/Rufus, and a Rule-Compliant amazon_agent (amazon.in + amazon.com)
+# Research 1: Keyword Research, Listing Design, COSMO/Rufus, and a Rule-Compliant amazon_agent
 
-*Research date: 18 November 2026. Saved from the research task in the planning chat. All source links are at the end and in `sources_all.md`.*
+*Research date: 18 November 2026. Saved from the research task in the planning chat. Marketplace-neutral: per-store rules for all 23 stores are in research 2. All source links are at the end and in `sources_all.md`.*
 
 **Reliability note:** Amazon official pages and the COSMO paper are primary sources. Seller forum posts are firsthand but anecdotal. Vendor and agency blogs are marketing, so verify their claims.
 
@@ -13,9 +13,9 @@ The best compliant approach in 2026 is to build every listing around shopper int
 - Rufus (renamed Alexa for Shopping in the US on May 13, 2026) answers questions from your catalog data, reviews and Q&A.
 
 The agent should:
-- merge third-party keyword data with Brand Analytics (available through SP-API in India);
+- merge third-party keyword data with Brand Analytics (available through SP-API in 18 stores, see research 2);
 - pull real search-term data from your own ad campaigns;
-- write each keyword cluster into a 75-character title, Item Highlights, bullets, backend terms (under 200 bytes on amazon.in, under 250 on amazon.com) and complete structured attributes.
+- write each keyword cluster into a 75-character title, Item Highlights, bullets, backend terms (within each store's byte limit, about 250 in most stores) and complete structured attributes.
 
 A human tests variants in Manage Your Experiments, because MYE has no API.
 
@@ -24,10 +24,10 @@ A human tests variants in Manage Your Experiments, because MYE has no API.
 - **Keywords and listing:**
   - Merge sources in this order: Brand Analytics (Search Query Performance, Top Search Terms), Sponsored Products auto-campaign search terms, reverse-ASIN data from one paid tool, then autocomplete.
   - Sort keywords into intent clusters (use-case, audience, location, season, complementary product), mirroring COSMO's 15 relation types.
-  - Write to the 2026 limits: 75-character title plus 125-character Item Highlights (since July 27, 2026, also announced on amazon.in), and backend terms under 200 bytes on amazon.in or under 250 on amazon.com.
+  - Write to the 2026 limits: 75-character title plus 125-character Item Highlights (since July 27, 2026), and backend terms within each store's byte limit.
 - **COSMO/Rufus:**
   - COSMO is an LLM-plus-human-annotation knowledge graph: 6.3M nodes, 29M edges, 18 categories, 15 relations, built from search-buy and co-buy pairs. It is deployed in Amazon search navigation.
-  - Rufus is a shopping-specialised LLM using retrieval-augmented generation (RAG) over the catalog, reviews and community Q&A, run by a query-planner model. It has been live for all India customers since its 2024 rollout.
+  - Rufus is a shopping-specialised LLM using retrieval-augmented generation (RAG) over the catalog, reviews and community Q&A, run by a query-planner model.
   - Neither system has an API, and the BSA restricts using Amazon materials to reverse engineer or train AI. So "reverse engineering" here means reading Amazon's published papers, not probing or scraping.
 - **Compliance:**
   - Keep the agent in "analyst mode": tool exports and SP-API reads go in, drafts come out, and a human publishes and runs MYE.
@@ -40,12 +40,10 @@ A human tests variants in Manage Your Experiments, because MYE has no API.
    - From January 21, 2025: 200-character maximum; no `! $ ? _ { } ^ ¬ ¦` unless part of the brand name; no word more than twice (prepositions, articles and conjunctions excepted).
    - From July 27, 2026: titles in all categories except media must be ≤75 characters including spaces. A new searchable Item Highlights field adds 125 characters.
    - Titles left over 75 characters are gradually replaced with Amazon's AI recommendation, and brand owners get 14 days to review it in Review Listing Changes.
-   - Amazon posted the same announcement on the amazon.in Seller Forums.
 2. **Backend search terms are byte-limited per marketplace.**
-   - India: under 200 bytes. Japan: 500. Elsewhere: under 250.
+   - Most stores: under 250 bytes. Japan: 500. India: 200 (see research 2 for all stores).
    - If an entry exceeds the limit, Amazon rejects or ignores all of it.
    - Brand names (including your own) and ASINs are not allowed.
-   - Seller Central India's error 97779 enforces the 200-byte cap, even though the India interface shows more space.
 3. **COSMO is real, peer-reviewed and deployed, but it is a behavioural knowledge graph, not a text scorer you can game.**
    - It learns why people bought from search-buy and co-buy logs.
    - To align with it, describe use-cases, audiences, settings and compatible products truthfully and specifically, in the words shoppers actually use.
@@ -58,8 +56,8 @@ A human tests variants in Manage Your Experiments, because MYE has no API.
    - Amazon recommends 8–10 weeks per test. Results update weekly, and "Experiment to Significance" ends a test automatically.
    - Amazon claims MYE can raise sales by up to 25%.
    - There is no SP-API endpoint for MYE.
-6. **SP-API gives you Brand Analytics data in India.**
-   - Search Query Performance, Search Catalog Performance, Market Basket and Repeat Purchase reports list IN among supported marketplaces.
+6. **SP-API gives you Brand Analytics data in 18 stores.**
+   - Search Query Performance, Search Catalog Performance, Market Basket and Repeat Purchase reports (store list in research 2).
    - Requires the Brand Analytics role and Brand Registry.
 7. **Budget reality.**
    - Helium 10's MCP connector is tied to the Diamond plan ($359/month, or $279/month billed yearly). Jungle Scout's MCP requires an enterprise Cobalt contract.
@@ -67,7 +65,7 @@ A human tests variants in Manage Your Experiments, because MYE has no API.
 
 ## 1. Real Seller Experiences
 
-**Sourcing gap:** no verifiable Reddit thread with firsthand MYE numbers, and no Indian-seller case study with hard figures, was found. Most "seller results" online come from tool-vendor or agency blogs and are marketing. The firsthand evidence comes from the Amazon Seller Forums:
+**Sourcing gap:** no verifiable Reddit thread with firsthand MYE numbers was found. Most "seller results" online come from tool-vendor or agency blogs and are marketing. The firsthand evidence comes from the Amazon Seller Forums:
 
 - **MYE main-image tests need traffic.** Sellers were told their products must meet minimum traffic requirements, and the threshold is not disclosed.
   - *For a new launch:* you probably cannot use MYE in the first weeks. Plan to test after ad-driven traffic builds.
@@ -78,7 +76,7 @@ A human tests variants in Manage Your Experiments, because MYE has no API.
   - Amazon's AI title suggestion sometimes lengthened titles past 100 characters.
   - A moderator clarified that exactly 75 characters is allowed.
   - *Implication:* write your own titles and Item Highlights, and re-check the live page 24–48 hours after saving.
-- **India backend confusion.** The amazon.in interface allows far more text than counts, but support confirms the 200-byte limit. Trust the byte limit.
+- **Backend field confusion.** In some stores the interface accepts far more text than counts. Trust the byte limit.
 - **Brand Referral Bonus.** Sellers thought it wasn't working. It appears only under Brands > Brand Referral Bonus, as a credit on referral fees.
 - **Rank manipulation.** Even authors who sell ranking services concede that search-find-buy is against Amazon's terms of service. It "works" until enforcement arrives.
 
@@ -103,10 +101,10 @@ A human tests variants in Manage Your Experiments, because MYE has no API.
 | 13 | Images (main + infographics) | Conversion | Design cost | Briefs only | MYE can test the main image |
 | 14 | A+ Content | Conversion; extra content Rufus may cite | Free (Brand Registry) | A+ Content API | MYE can test A+ |
 | 15 | Manage Your Experiments | Controlled A/B on title, main image, A+, bullets, description | Free | **No API, human only** | Amazon: up to 25% sales increase |
-| 16 | Amazon Vine | Genuine early reviews from invited reviewers | US tiered fee ($0 for 1–2 units, $75 for 3–10, $200 for up to 30); India fee unconfirmed | Manual enrolment | Amazon: up to 30% higher sales with a Vine review |
+| 16 | Amazon Vine | Genuine early reviews from invited reviewers | US tiered fee ($0 for 1–2 units, $75 for 3–10, $200 for up to 30); other stores: check Seller Central | Manual enrolment | Amazon: up to 30% higher sales with a Vine review |
 | 17 | Request a Review / Solicitations API | Compliant review request | Free | Yes: SP-API Solicitations | Compliant by design |
 | 18 | Launch pricing, coupons, deals | Conversion and velocity through real discounts | Discount + fees | Human approves price changes | Allowed when open to all shoppers |
-| 19 | External traffic + Amazon Attribution + Brand Referral Bonus | Real outside demand, measured; bonus averages 10% of qualifying sales (US) | Free to enrol | Attribution via the Ads API | India availability unconfirmed |
+| 19 | External traffic + Amazon Attribution + Brand Referral Bonus | Real outside demand, measured; bonus averages 10% of qualifying sales (US) | Free to enrol | Attribution via the Ads API | Availability varies by store |
 | 20 | Brand Store, Amazon Posts, video | Discovery, conversion | Free | Manual | Amazon features |
 | 21 | Answering buyer questions in the listing | Rufus draws on Q&A | Free | Draft automatically | Amazon Science |
 
@@ -120,7 +118,7 @@ A human tests variants in Manage Your Experiments, because MYE has no API.
 | Competitor or own brand names, or ASINs, in backend terms | Search-terms guidance | Suppression, account-health risk |
 | Keyword stuffing; word more than twice in the title; promotional words | Title policy (Jan 2025) and search-term rules | Suppression or AI rewrite |
 | Browser automation or scraping of Seller Central; sharing the login with a tool | Agent Policy + SP-API Acceptable Use Policy | Access restriction |
-| Scraping amazon.in or amazon.com search or autocomplete with bots; hiding automation; bypassing CAPTCHAs | Conditions of Use; Agent Policy | Blocks; contract breach |
+| Scraping any Amazon store's search or autocomplete with bots; hiding automation; bypassing CAPTCHAs | Conditions of Use; Agent Policy | Blocks; contract breach |
 | Using Amazon data to train or reverse engineer AI models | 2026 BSA update (reported by EcommerceBytes) | Contract breach |
 
 **Grey areas, treated as NOT allowed:**
@@ -176,8 +174,8 @@ A human tests variants in Manage Your Experiments, because MYE has no API.
 
 - **Timeline:**
   - US beta: February 2024.
-  - India beta: August 27, 2024, then phased rollout. Amazon India says Rufus is now available to all India customers in the app and on desktop.
-  - US rename to Alexa for Shopping: May 13, 2026. Not confirmed for India.
+  - US rename to Alexa for Shopping: May 13, 2026.
+  - Country availability (13 full + 2 beta, Nov 2026) is in research 2.
 - **Architecture (official sources):**
   - A custom shopping LLM trained primarily on the catalog, reviews and community Q&A, plus curated web information. It uses RAG and reinforcement learning from customer feedback.
   - A query-planner model handles query classification and retrieval enhancement, and sits on the critical path.
@@ -197,12 +195,12 @@ A human tests variants in Manage Your Experiments, because MYE has no API.
 
 ## 4. Listing Rules (2026)
 
-| Field | amazon.com | amazon.in | Notes |
+| Field | Most stores | Exceptions | Notes |
 |---|---|---|---|
-| Title | ≤75 chars incl. spaces (non-media) since July 27, 2026 | Same | No `! $ ? _ { } ^ ¬ ¦`; no word more than twice; no promo phrases; brand first |
+| Title | ≤75 chars incl. spaces (non-media) since July 27, 2026 | Not SA, EG, TR, AE | No `! $ ? _ { } ^ ¬ ¦`; no word more than twice; no promo phrases; brand first |
 | Item Highlights | 125 chars, searchable | Same | Unlocks only when title ≤75; don't repeat title words |
 | Bullets | Category style guide (usually 5) | Same | One buying question each |
-| Backend search terms | <250 bytes | <200 bytes | Over the limit = whole field ignored; no brands or ASINs; no "new," "sale," "best" |
+| Backend search terms | <250 bytes | JP 500, IN 200 | Over the limit = whole field ignored; no brands or ASINs; no "new," "sale," "best" |
 | Main image | Pure white background, product ~85% of frame, no added text or logos | Same | Verify current pixel minimums in Seller Central |
 | A+ Content | Brand Registry | Brand Registry | Testable in MYE; A+ Content API |
 
@@ -212,7 +210,7 @@ A human tests variants in Manage Your Experiments, because MYE has no API.
 3. Title: Brand + core noun + one differentiator + size/count, ≤75 characters.
 4. Item Highlights: material, use-case and audience.
 5. One intent cluster per bullet.
-6. Backend terms: synonyms, misspellings, romanised Hindi or Hinglish. Devanagari uses 3 bytes per character, so prefer romanised forms.
+6. Backend terms: synonyms, misspellings, local-language variants. Non-Latin scripts use 2–3 bytes per character, so count bytes.
 7. Fill every structured attribute.
 8. After 2–4 weeks of ad data, move converting queries up into the listing.
 9. When eligible, run one MYE test at a time for 8–10 weeks.
@@ -261,7 +259,6 @@ A human tests variants in Manage Your Experiments, because MYE has no API.
   - Brand Referral Bonus: averages 10% of qualifying sales (US).
   - COSMO: up to 60% gains on downstream tasks.
 - **Independent studies:** correlational only (e.g. Amalytix's Rufus analysis).
-- **Indian case studies with verified numbers:** none found.
 - **Recommendation:** make this launch its own case study. Log every listing version, its go-live date, the SQP metrics that followed, and MYE outcomes.
 
 ## Recommendations
@@ -275,7 +272,7 @@ A human tests variants in Manage Your Experiments, because MYE has no API.
 3. **Launch:**
    - Sponsored Products auto campaign plus exact-match campaigns on the top 10 terms.
    - A real coupon.
-   - Vine, if the fee fits (check the amazon.in fee).
+   - Vine, if the fee fits (check the fee in your store).
 4. **Weeks 2–6:** pull SQP weekly via SP-API and ad search terms via the Ads API. Promote converting queries into the listing, with human approval.
 5. **When eligible:** MYE, one variable at a time (main image, then title).
 6. **Hard stops coded into the agent:**
@@ -289,7 +286,7 @@ A human tests variants in Manage Your Experiments, because MYE has no API.
 
 - Reddit and Quora firsthand reports with numbers were not verifiable. Vendor case studies are marketing.
 - The Agent Policy and Seller Central help pages sit behind login. Details come from forum announcements, the published BSA text (Australia page) and secondary summaries.
-- Unconfirmed for India: Vine fee, Brand Referral Bonus availability, and whether the Alexa for Shopping rename applies.
+- Vine fees and Brand Referral Bonus availability outside the US are unconfirmed.
 - Image rules were not re-verified for 2026.
 
 ## Sources

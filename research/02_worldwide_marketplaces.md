@@ -1,6 +1,6 @@
-# Research 2: Amazon Worldwide for an Indian Brand-Registered Seller (late 2026)
+# Research 2: All Amazon Marketplaces Worldwide (late 2026)
 
-*Research date: 18 November 2026. Covers all Amazon marketplaces: listing rules, APIs, compliance, keyword tools, Amazon's published search research, and first-market choice. Source links are in `sources_all.md` section D.*
+*Research date: 18 November 2026. Covers all Amazon marketplaces: listing rules, APIs, compliance, keyword tools, and Amazon's published search research. Neutral: no seller country or target marketplace is assumed. Source links are in `sources_all.md` section D.*
 
 **Evidence labels used below:** *official* = Amazon pages or SP-API documentation; *research* = papers; *anecdote* = seller or agency stories; *vendor* = tool marketing.
 
@@ -10,15 +10,10 @@
 
 Amazon now runs 23 seller marketplaces split across three Seller Central/SP-API regions. The rules the agent must obey are not uniform:
 - The 75-character title cap applies everywhere except Saudi Arabia, Egypt, Türkiye and the UAE.
-- Backend byte limits differ: India 200, Japan 500, most others about 250.
+- Backend byte limits differ: most stores about 250, Japan 500, India 200.
 - Brand Analytics' Search Query Performance is available via SP-API in only 18 of the 23 stores.
 
-For a small-budget Indian seller, the evidence favours this order:
-1. amazon.in first.
-2. Then the UAE: an English-language store with light title rules, full SQP API coverage and a short shipping lane.
-3. Then the US: high reward but high competition.
-
-Continental EU and Japan carry the heaviest compliance and language costs.
+Continental EU and Japan carry the heaviest compliance and language costs. English-language stores (US, UK, CA, AU, SG, AE, IE, ZA) need no translation.
 
 ## TL;DR
 
@@ -26,13 +21,12 @@ Continental EU and Japan carry the heaviest compliance and language costs.
   - North America: US, CA, MX, BR.
   - Europe: IE, ES, UK, FR, BE, NL, DE, IT, SE, ZA, PL, SA, EG, TR, AE, **IN**.
   - Far East: SG, AU, JP.
-  - India and the Gulf use the European endpoint.
+  - The Middle East, Türkiye, South Africa and India also use the European endpoint.
   - Multi-byte scripts (Japanese, Devanagari, Arabic) use up the backend byte budget 2–3× faster.
 - **The agent's data layer is region-bound.**
   - SQP and Search Catalog Performance via SP-API cover 18 stores: not IE, BE, PL, EG or ZA. Each request covers one marketplace.
   - MYE still has no API.
   - The Agent Policy (BSA Section 19, March 4, 2026) applies to any automated tool touching Amazon services.
-- **Best first targets on a student budget: India → UAE → US.**
 
 ## Key Findings
 
@@ -47,10 +41,7 @@ Continental EU and Japan carry the heaviest compliance and language costs.
 5. **Alexa for Shopping (formerly Rufus)** *(official, aboutamazon.com, updated Nov 13, 2026)*:
    - Full availability in 13 countries: US, UK, DE, FR, IT, ES, CA, JP, IN, BR, MX, Austria, AU.
    - Beta in the UAE and Türkiye.
-6. **Amazon Global Selling India** *(official, Oct 27, 2025)*:
-   - $20B in cumulative e-commerce exports from India since 2015, with an $80B goal by 2030.
-   - Seller base grew 33% in a year; 200,000+ exporters; 18+ international marketplaces.
-   - The US is the top destination.
+6. **Amazon Global Selling** lets sellers in many countries list in other Amazon stores. The rules, fees and supported stores depend on the seller's own country, so check them for yours.
 7. **Keywords must be researched per marketplace.** BIL machine translation gets the words right but local search intent wrong.
 8. **Compliance diverges sharply by region.**
    - EU GPSR (since Dec 13, 2024) requires manufacturer and EU Responsible Person details plus safety information in the local language. Missing data leads to deactivation.
@@ -81,7 +72,7 @@ Continental EU and Japan carry the heaviest compliance and language costs.
 | Saudi Arabia | amazon.sa | 2020 | EU | English or Arabic (Arabic recommended) | Mid/growing | **No** | ~250 B | Yes | Not listed | Not listed |
 | Egypt | amazon.eg | 2021 | EU | Arabic/English | Small | **No** | ~250 B | **No** | Not listed | Not listed |
 | South Africa | amazon.co.za | 2024 | EU | English | Small/new | Yes | ~250 B | **No** | Not listed | Not listed |
-| India | amazon.in | 2013 | EU (API) | English (Indic optional) | Large/home | Yes | **200 B** | Yes | Not listed | Yes |
+| India | amazon.in | 2013 | EU (API) | English (Indic optional) | Large | Yes | **200 B** | Yes | Not listed | Yes |
 | Japan | amazon.co.jp | 2000 | FE | Japanese | Large | Yes | **500 B** | Yes | Not listed | Yes |
 | Australia | amazon.com.au | 2017 | FE | English | Mid | Yes | ~250 B | Yes | Not listed | Yes |
 | Singapore | amazon.sg | 2019 | FE | English | Small | Yes | ~250 B | Yes | Not listed | Not listed |
@@ -89,7 +80,7 @@ Continental EU and Japan carry the heaviest compliance and language costs.
 **Notes:**
 - **Program availability per store:** no official per-country matrix was found for Brand Registry, Sponsored ads, A+, Vine, Brand Referral Bonus or MYE. Check Seller Central for each store.
   - Amazon Ads documents branded-search metrics across NA, Brazil, most EU stores, the Middle East (AE, SA, EG) and APAC (AU, JP, IN, SG), which indicates Sponsored Brands/Display exist there.
-- **Brand Registry:** trademarks from the US, BR, CA, MX, AU, **IN**, JP, FR, DE, IT, TR, SG, ES, NL, SA, UK, EU and UAE are eligible *(vendor documentation)*. An IP India trademark qualifies.
+- **Brand Registry:** trademarks from the US, BR, CA, MX, AU, IN, JP, FR, DE, IT, TR, SG, ES, NL, SA, UK, EU and UAE are eligible *(vendor documentation)*.
 - **MYE:** once US-only, later reported in the UK. It has no API anywhere.
 
 ## 2. Per-Marketplace Listing Rules
@@ -135,10 +126,8 @@ Continental EU and Japan carry the heaviest compliance and language costs.
 - North America: unified (US/CA/MX/BR); Mexico has its own BSA since March 4, 2026.
 - Japan, Australia, Singapore, India, UAE and Saudi Arabia: typically registered separately *(vendor guidance; confirm in Seller Central)*.
 
-**Amazon Global Selling India** *(official)*
-- 18 marketplaces, including the US, CA, MX, UK, DE, FR, IT, ES, SE, NL, PL, AE and SA.
-- Markets Amazon says have strong demand for Indian sellers: US, UK, DE, CA, AE, FR, IT, ES, SA.
-- FBA or merchant-fulfilled; payouts in INR.
+**Amazon Global Selling**
+- Programmes differ by the seller's home country (supported stores, payout currency, logistics). Not covered here, because no seller country is assumed.
 
 **Build International Listings (BIL)**
 - *Official:* cross-lists offers, syncs prices with currency rules, and "in many cases" machine-translates listings.
@@ -209,7 +198,7 @@ Sorftime was not verified. The best per-store source remains Brand Analytics its
   - product identification;
   - safety information in the language of the country of sale.
 - Non-compliant listings are deactivated and surface under "GPSR Issues."
-- **An Indian manufacturer must pay for an EU Responsible Person service before any EU sale.**
+- **A manufacturer outside the EU must pay for an EU Responsible Person service before any EU sale.**
 
 **EU DSA and EPR**
 - The DSA requires trader verification before listing.
@@ -235,7 +224,6 @@ Sorftime was not verified. The best per-store source remains Brand Analytics its
 - **Official forums:** Amazon runs regional Seller Forums. Spanish-store community managers confirmed that non-EU sellers need an EU Responsible Person.
 - **UK/EU:** MYE reached the UK months after the US. Agencies consistently report that BIL translation underperforms native copy in Germany and France.
 - **Germany-first case** *(agency anecdote)*: a baby-skincare brand chose Germany before the US, despite about 1.3M US monthly searches vs about 91K in Germany, for profitability and lower saturation. This is not a general rule.
-- **Indian exporters:** Indian guides often suggest the UAE or UK first. Amazon names the US as the top destination.
 - **Gap:** no primary posts were retrieved from Reddit, Quora, or Japanese, Arabic or Spanish communities. Still to gather.
 
 ## 7. Amazon's Published Search Research (study only)
@@ -263,20 +251,9 @@ Sorftime was not verified. The best per-store source remains Brand Analytics its
 - No keyword stuffing.
 - Treat each locale as its own query vocabulary.
 
-## 8. First Targets for a Small-Budget Indian Seller
+## 8. Choosing a Marketplace
 
-*Factual trade-offs, not financial advice.*
-
-| Option | For | Against | Verdict |
-|---|---|---|---|
-| **amazon.in** | No export logistics; SQP API; AfS live | Price-sensitive | Launch and validate here first |
-| **UAE** | English store; no 75-char cap; SQP API; AfS beta; AGS India support; short lane from India; keyword data from Helium 10, SellerApp, AMZScout, DataHawk | Smaller; separate account; Arabic product labels | Best first export test |
-| **US** | Largest; top AGS destination; every tool and API; MYE | Highest competition and ad costs; US compliance; long shipping | Second step once unit economics are proven |
-| **UK** | English; strong AGS demand | Separate safety and VAT regime | Alternative to the US |
-| **Saudi Arabia** | Growing; SQP API; English allowed | Arabic recommended; fewer tools; separate account | After UAE |
-| **Continental EU** | Large, profitable for quality goods | GPSR Responsible Person, EPR, VAT, native-language listings | Defer until funded |
-| **Japan** | Large, high-value | Japanese listings and support; 3-byte characters | Defer |
-| **AU / SG / CA** | English; SQP API | Smaller; separate accounts (AU/SG) | Opportunistic |
+Removed: the earlier version assumed a seller country. Which store to start in depends on where the seller is based, the product, and the budget. This is still to be researched.
 
 ## Recommendations for the Agent
 
@@ -289,9 +266,8 @@ Sorftime was not verified. The best per-store source remains Brand Analytics its
    - Log every action.
    - Require human approval for publishing and for all MYE work.
    - Build a kill switch for "cease access" requests.
-4. **Sequence: India → UAE → US (or UK).** Refine keywords with India SQP, test the UAE with English listings plus localised Arabic backend terms, then scale to the US.
-5. **Never trust BIL alone.** Clone with BIL, then regenerate local keywords from SQP/Top Search Terms and a tool that covers that store.
-6. **Before any EU sale:** an EU Responsible Person, GPSR safety data in each language, and EPR registrations.
+4. **Never trust BIL alone.** Clone with BIL, then regenerate local keywords from SQP/Top Search Terms and a tool that covers that store.
+5. **Before any EU sale:** an EU Responsible Person, GPSR safety data in each language, and EPR registrations.
 
 ## Caveats
 

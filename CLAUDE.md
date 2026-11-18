@@ -5,11 +5,13 @@ This project builds `amazon_agent`, a keyword research and listing optimisation 
 ## Read first
 
 - `docs/compliance_rules.md`: these rules are hard limits. Never write code that breaks them.
-- `research/01_india_us_keywords_cosmo_rufus.md`: background on Amazon's listing rules, COSMO and Rufus.
+- `research/01_keywords_listing_cosmo_rufus.md`: keyword methods, listing rules, COSMO and Rufus.
+- `research/02_worldwide_marketplaces.md`: per-store rules for all 23 Amazon marketplaces.
 
 ## Non-negotiables
 
-- No browser automation or scraping of Seller Central, amazon.in, amazon.com or any keyword tool's website.
+- No browser automation or scraping of Seller Central, any Amazon store, or any keyword tool's website.
+- Never assume the seller's country or target marketplace. Marketplace is a config setting; per-store limits come from config or the Product Type Definitions API.
 - Data comes only from: tool CSV exports or official tool APIs/connectors, Amazon SP-API, Amazon Ads API, files the seller provides.
 - Every write to Amazon needs explicit human approval.
 - Every SP-API request sets the user agent to include `Agent/amazon_agent`.

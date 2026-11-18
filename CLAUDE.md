@@ -5,6 +5,7 @@ This project builds `amazon_agent`, a keyword research and listing optimisation 
 ## Read first
 
 - `docs/compliance_rules.md`: these rules are hard limits. Never write code that breaks them.
+- `docs/amazon_policies_index.md`: every Amazon agreement, policy and law that governs the agent, with official links and a concerns map (C1–C14). Check it before adding any feature.
 - `research/01_keywords_listing_cosmo_rufus.md`: keyword methods, listing rules, COSMO and Rufus.
 - `research/02_worldwide_marketplaces.md`: per-store rules for all 23 Amazon marketplaces.
 - `research/03_country_neutral_round.md`: methods, automation rules, SP-API roles.

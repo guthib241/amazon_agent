@@ -1,5 +1,7 @@
 # Compliance rules (hard limits)
 
+Full list of governing agreements, policies and laws, with official links: `docs/amazon_policies_index.md`.
+
 Based on research 1. These summarise public sources and Amazon forum posts; they are not legal advice. Before going live, read the current Business Solutions Agreement, Agent Policy and SP-API Acceptable Use Policy in Seller Central, and ask Seller Support in writing whether the setup complies.
 
 ## The agent must NEVER
@@ -17,6 +19,10 @@ Based on research 1. These summarise public sources and Amazon forum posts; they
 11. Train or fine-tune any model on Amazon data (reported BSA Section 4.2). Inference-time use only.
 12. Pay any service that promises Amazon's Choice or keyword "ranking campaigns" (search-find-buy), or put badge-like graphics ("#1 Choice", "Amazon's Choice") in images, title or bullets.
 13. Put instruction-like text aimed at AI shopping assistants into listings.
+14. Write or generate customer review text of any kind (Amazon reviews policy; US FTC rule 16 CFR 465 covers AI-generated fake reviews).
+15. Change prices, coupons, bids or budgets automatically (Fair Pricing policy; Ads terms). Suggestions only, human decides.
+16. Message buyers (Communication guidelines). Review requests only through the Solicitations API.
+17. Make product claims that need substantiation (health, safety, certifications) unless a human has confirmed the evidence (Prohibited product claims).
 
 ## The agent MUST
 

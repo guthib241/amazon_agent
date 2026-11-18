@@ -32,6 +32,7 @@ amazon_agent/
 ├── .gitignore             keeps credentials and raw data out of git
 ├── docs/
 │   ├── compliance_rules.md  hard rules the agent must follow
+│   ├── amazon_policies_index.md  every Amazon agreement/policy/law with official links + concerns map
 │   └── plan.md              phase-by-phase build plan
 ├── research/
 │   ├── 01_keywords_listing_cosmo_rufus.md    research report 1

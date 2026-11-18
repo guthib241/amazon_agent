@@ -115,6 +115,9 @@ class FakeTransport:
             items.append({"id": t["id"], "label": label, "brand": brand})
         return {"items": items}
 
+    def _second_opinion(self, data, request):
+        return self._judge_relevance(data, request)
+
     def _cluster_intents(self, data, request):
         ids = [t["id"] for t in data["terms"]]
         uses = [t["id"] for t in data["terms"] if any(w in t["term"] for w in ("hiking", "gym", "kids", "car"))]

@@ -71,6 +71,7 @@ class Settings:
     budget_daily_usd: float = 10.0
     share_keyword_text: bool = True            # send keyword text (never metrics) to the AI model
     strong_review: bool = True                 # Opus checks the 3 drafts once per writing run
+    second_opinion: bool = True                # the writing model re-checks the top 30 keywords
     # Automation (all off by default). These cover decisions inside the agent only. Anything that would
     # change the seller's Amazon account always waits for a person (Amazon Agent Policy; CLAUDE.md).
     auto_seeds: bool = False                   # accept the suggested seed search terms
@@ -131,7 +132,7 @@ class Settings:
 
 
 UI_SETTING_KEYS = ("model_fast", "model_main", "model_strong", "budget_total_usd", "budget_daily_usd",
-                   "share_keyword_text", "strong_review", "auto_seeds", "auto_approve", "auto_retry",
+                   "share_keyword_text", "strong_review", "second_opinion", "auto_seeds", "auto_approve", "auto_retry",
                    "auto_run_on_files", "batch_mode", "watch_downloads", "watch_folder", "spapi_region",
                    "spapi_marketplace_id")
 

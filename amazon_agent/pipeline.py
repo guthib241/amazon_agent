@@ -215,7 +215,7 @@ class ImportStep(Step):
     outputs = ("processed/keywords_merged.json", "processed/brands_seen.json")
 
     def fingerprint(self, ctx):
-        return _fhash(*raw_files(ctx.pdir / "raw"))
+        return _fhash(*raw_files(ctx.pdir / "raw"), ctx.pdir / "raw" / ".mappings.json")
 
     def run(self, ctx):
         merged, brands, files_info = import_all(ctx.pdir / "raw")
@@ -253,13 +253,17 @@ class RelevanceStep(Step):
 
     def fingerprint(self, ctx):
         s = ctx.settings
-        return sha256_obj([_fhash(_p(ctx, "keywords_merged.json")), facts_hash(ctx.card()), ctx.use_ai(), s.model_fast])
+        return sha256_obj([_fhash(_p(ctx, "keywords_merged.json")), facts_hash(ctx.card()), ctx.use_ai(), s.model_fast,
+                           s.second_opinion and s.model_main])
 
     def run(self, ctx):
         keywords = read_json(_p(ctx, "keywords_merged.json"), [])
         results = brain.run_relevance(llm=ctx.llm, card=ctx.card(), keywords=keywords,
                                       store_path=_p(ctx, "relevance.json"), use_ai=ctx.use_ai(),
                                       product=ctx.product, should_stop=ctx.should_stop)
+        if ctx.use_ai() and ctx.settings.second_opinion:
+            brain.second_opinion(llm=ctx.llm, card=ctx.card(), keywords=keywords, results=results,
+                                 store_path=_p(ctx, "relevance.json"), product=ctx.product)
         counts: dict[str, int] = {}
         for k in keywords:
             lab = results.get(k["norm"], {}).get("label", "unjudged")
@@ -277,7 +281,7 @@ class ScoreStep(Step):
 
     def fingerprint(self, ctx):
         return sha256_obj([_fhash(_p(ctx, "keywords_merged.json"), _p(ctx, "relevance.json"),
-                                  _p(ctx, "brands_seen.json")), card_hash(ctx.card())])
+                                  _p(ctx, "brands_seen.json"), ctx.pdir / "keyword_choices.json"), card_hash(ctx.card())])
 
     def run(self, ctx):
         card = ctx.card()
@@ -285,7 +289,7 @@ class ScoreStep(Step):
         rel = (read_json(_p(ctx, "relevance.json"), {}) or {}).get("results", {})
         ai_brands = sorted({r["brand"] for r in rel.values() if r.get("brand")})
         brands = brain.brand_list(card, read_json(_p(ctx, "brands_seen.json"), []), ai_brands)
-        scored = brain.score_keywords(card, keywords, rel, brands)
+        scored = brain.score_keywords(card, keywords, rel, brands, read_json(ctx.pdir / "keyword_choices.json", {}))
         atomic_write_json(_p(ctx, "brands.json"), brands)
         atomic_write_json(_p(ctx, "keywords_scored.json"), scored)
         header = ["rank", "term", "score", "eligible", "relevance", "volume", "search_frequency_rank", "sources",
@@ -318,11 +322,26 @@ class PlanStep(Step):
         atomic_write_csv(_p(ctx, "badge_targets.csv"), ["target_query", "volume", "search_frequency_rank", "score"], [
             [t, by_term.get(t, {}).get("volume"), by_term.get(t, {}).get("sfr"), by_term.get(t, {}).get("score")]
             for t in plan.get("target_phrases", [])])
+        run_quality(ctx)
         if groups:
             activity.current().info("Shopper intents: " + ", ".join(g["name"] for g in groups[:8]))
         if plan.get("target_phrases"):
             activity.current().info("Long-tail targets for Amazon's Choice: " + ", ".join(plan["target_phrases"]))
         return StepResult("done", f"{len(groups)} shopper intents, {len(plan.get('target_phrases', []))} long-tail targets")
+
+
+def run_quality(ctx: Ctx) -> list[dict]:
+    """Quality alarms: warn when results look wrong. New alarms go to the activity feed."""
+    from .keywords.quality import check
+
+    old = {a["code"] for a in (read_json(_p(ctx, "quality.json"), {}) or {}).get("alarms", [])}
+    alarms = check(ctx.pdir, ctx.card())
+    atomic_write_json(_p(ctx, "quality.json"), {"checked_at": datetime.now().isoformat(timespec="seconds"),
+                                                "alarms": alarms})
+    for a in alarms:
+        if a["code"] not in old:
+            activity.current().warn(f"Quality check: {a['text']}", a.get("fix", ""))
+    return alarms
 
 
 def _version_for(ctx: Ctx, fingerprint: str) -> str:
@@ -446,6 +465,7 @@ class ReviewStep(Step):
         if review:
             activity.current().info(f"{activity.model_name(ctx.settings.model_strong)} recommends draft {review['recommended']}",
                                     review.get("reason", ""))
+        run_quality(ctx)
         rec = f"; the review recommends draft {review['recommended']}" if review else ""
         return StepResult("done", f"Draft {version} checked{rec}")
 

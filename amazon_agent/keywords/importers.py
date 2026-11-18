@@ -158,10 +158,17 @@ def _metric_columns(hnorm: list[str]) -> dict[str, int]:
     return cols
 
 
+def _real_term(n: str) -> bool:
+    """A search, not a stray letter or code: at least 2 characters (1 is fine in Chinese/Japanese)."""
+    return len(n) >= 2 or bool(re.search(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", n))
+
+
 def _guess_term_column(rows: list[list[str]]) -> tuple[int, int] | None:
     """No known keyword header: pick the column that looks most like search terms (mostly letters,
-    1-8 words). Returns (header_row_index, column) or None."""
-    sample = [r for r in rows[:200] if any(c.strip() for c in r)]
+    1-8 words, usually several). Lines before the table (report titles) are skipped.
+    Returns (header_row_index, column) or None."""
+    first = next((i for i, r in enumerate(rows[:40]) if len([c for c in r if c.strip()]) >= 2), 0)
+    sample = [r for r in rows[first:first + 200] if any(c.strip() for c in r)]
     if len(sample) < 3:
         return None
     width = max(len(r) for r in sample)
@@ -170,61 +177,99 @@ def _guess_term_column(rows: list[list[str]]) -> tuple[int, int] | None:
         vals = [r[col].strip() for r in sample[1:] if col < len(r) and r[col].strip()]
         if not vals:
             continue
-        good = sum(1 for v in vals if re.search(r"[^\W\d_]", v) and 1 <= len(v.split()) <= 8 and not find_asins(v)
-                   and len(v) <= 80)
-        score = good / len(sample[1:])
+        good = [v for v in vals if re.search(r"[^\W\d_]", v) and 1 <= len(v.split()) <= 8 and not find_asins(v)
+                and len(v) <= 80 and _real_term(norm_text(v))]
+        multi = sum(1 for v in good if len(v.split()) >= 2)
+        score = len(good) / len(sample[1:]) + 0.25 * multi / len(sample[1:])
         if score > best_score:
             best, best_score = col, score
     if best is None or best_score < 0.6:
         return None
-    return 0, best
+    return first, best
 
 
-def parse_file(path: Path, source_hint: str = "other") -> tuple[list[KeywordRow], set[str]]:
-    """Return keyword rows and brand names seen in the file (from Top Search Terms brand columns)."""
-    rows = _read_rows(path)
+def detect(rows: list[list[str]]) -> dict:
+    """What the importer will read from a file: header row, keyword column, volume, rank, type."""
     header_idx = None
     for i, row in enumerate(rows[:40]):
         if any(_is_term_header(c) for c in row):
             header_idx = i
             break
-    out: list[KeywordRow] = []
-    brands_seen: set[str] = set()
-
+    guessed = False
     if header_idx is None:
         single = all(len([c for c in r if c.strip()]) <= 1 for r in rows[:50])
         guess = None if single else _guess_term_column(rows)
         if guess is None:
-            # Plain list: one keyword per line (first column).
-            for row in rows:
-                if row and row[0].strip():
-                    term = row[0].strip()
-                    n = norm_keyword(term)
-                    if n and not find_asins(term) and re.search(r"[^\W\d_]", n):
-                        out.append(KeywordRow(term=term, norm=n, source=source_hint if source_hint != "tst" else "other",
-                                              file=path.name))
-            return out, brands_seen
+            return {"header_row": None, "term": 0, "volume": None, "sfr": None, "type": "other", "list": True,
+                    "guessed": False}
         header_idx, term_col = guess
+        guessed = True
     else:
         term_col = next(i for i, h in enumerate(rows[header_idx]) if _is_term_header(h))
-
-    header = rows[header_idx]
-    hnorm = [norm_text(h) for h in header]
+    hnorm = [norm_text(h) for h in rows[header_idx]]
     sfr_col = next((i for i, h in enumerate(hnorm) if any(x in h for x in SFR_HINTS)), None)
     vol_cols = [i for i, h in enumerate(hnorm)
                 if any(x in h for x in VOLUME_HINTS) and "growth" not in h and "%" not in h and "wachstum" not in h]
-    vol_col = min(vol_cols, key=lambda i: _volume_priority(header[i])) if vol_cols else None
+    vol_col = min(vol_cols, key=lambda i: _volume_priority(rows[header_idx][i])) if vol_cols else None
+    metric_cols = _metric_columns(hnorm)
+    is_sqp = "imp_total" in metric_cols or any("search query volume" in h for h in hnorm)
+    kind = "sqp" if is_sqp else "tst" if sfr_col is not None else ("poe" if vol_col is not None else "other")
+    return {"header_row": header_idx, "term": term_col, "volume": vol_col, "sfr": sfr_col, "type": kind,
+            "list": False, "guessed": guessed}
+
+
+def inspect_file(path: Path, mapping: dict | None = None) -> dict:
+    """For the app's file check: columns with sample values and what the importer will use."""
+    rows = _read_rows(Path(path))
+    det = {**detect(rows), **(mapping or {})}
+    hr = det["header_row"]
+    header = rows[hr] if hr is not None and hr < len(rows) else []
+    body = [r for r in rows[(hr + 1 if hr is not None else 0):] if any(c.strip() for c in r)]
+    cols = []
+    for i in range(max([len(header)] + [len(r) for r in body[:20]] + [0])):
+        cols.append({"index": i, "name": header[i] if i < len(header) else f"Column {i + 1}",
+                     "samples": [r[i] for r in body[:4] if i < len(r)]})
+    parsed, _ = parse_file(Path(path), mapping=mapping)
+    return {"detected": det, "columns": cols, "rows": len(parsed), "sample_terms": [r.term for r in parsed[:8]],
+            "header_rows": [r[:8] for r in rows[:max(0, (hr or 0))][:3]]}
+
+
+def parse_file(path: Path, source_hint: str = "other", mapping: dict | None = None) -> tuple[list[KeywordRow], set[str]]:
+    """Return keyword rows and brand names seen in the file (from Top Search Terms brand columns).
+    `mapping` (from the app's file check) overrides which row and columns are read."""
+    rows = _read_rows(path)
+    out: list[KeywordRow] = []
+    brands_seen: set[str] = set()
+    det = {**detect(rows), **(mapping or {})}
+    header_idx = det["header_row"]
+
+    if header_idx is None:
+        # Plain list: one keyword per line (first column, or the column chosen in the file check).
+        col = det.get("term") or 0
+        for row in rows:
+            if len(row) > col and row[col].strip():
+                term = row[col].strip()
+                n = norm_keyword(term)
+                if n and not find_asins(term) and re.search(r"[^\W\d_]", n) and _real_term(n):
+                    out.append(KeywordRow(term=term, norm=n, source=source_hint if source_hint not in ("tst", "sqp") else "other",
+                                          file=path.name))
+        return out, brands_seen
+
+    term_col = det["term"]
+    header = rows[header_idx]
+    hnorm = [norm_text(h) for h in header]
+    sfr_col = det["sfr"]
+    vol_col = det["volume"]
     brand_cols = [i for i, h in enumerate(hnorm) if any(x in h for x in BRAND_HINTS)]
     asin_cols = [i for i, h in enumerate(hnorm) if "asin" in h and "share" not in h and "count" not in h]
     click_share_cols = [i for i, h in enumerate(hnorm) if "click share" in h and ("#" in h or "product" in h)]
     conv_share_cols = [i for i, h in enumerate(hnorm) if "conversion share" in h]
     metric_cols = _metric_columns(hnorm)
-    is_sqp = "imp_total" in metric_cols or any("search query volume" in h for h in hnorm)
-    source = "sqp" if is_sqp else "tst" if sfr_col is not None else ("poe" if vol_col is not None else source_hint)
+    source = det["type"] if det["type"] != "other" else source_hint
     window = ""
     if vol_col is not None:
         m = re.search(r"(\d+)\s*(day|tag|jour|día|giorn|日)", hnorm[vol_col])
-        window = f"{m.group(1)}d" if m else ("sqp" if is_sqp else header[vol_col])
+        window = f"{m.group(1)}d" if m else ("sqp" if det["type"] == "sqp" else header[vol_col])
 
     for row in rows[header_idx + 1:]:
         if len(row) <= term_col:
@@ -233,7 +278,7 @@ def parse_file(path: Path, source_hint: str = "other") -> tuple[list[KeywordRow]
         if not term or _is_term_header(term):
             continue
         n = norm_keyword(term)
-        if not n or find_asins(term) or len(n.split()) > 12 or not re.search(r"[^\W\d_]", n):
+        if not n or find_asins(term) or len(n.split()) > 12 or not re.search(r"[^\W\d_]", n) or not _real_term(n):
             continue
         brands = [row[i].strip() for i in brand_cols if i < len(row) and row[i].strip()]
         asins = [row[i].strip() for i in asin_cols if i < len(row) and row[i].strip() and find_asins(row[i])]
@@ -271,14 +316,25 @@ def raw_files(raw_dir: Path) -> list[Path]:
                   and p.name.upper() != "README.TXT")
 
 
+MAPPINGS_FILE = ".mappings.json"
+
+
 def import_all(raw_dir: Path) -> tuple[list[MergedKeyword], set[str], list[dict]]:
+    import json as _json
+
+    mpath = Path(raw_dir) / MAPPINGS_FILE
+    try:
+        mappings = _json.loads(mpath.read_text(encoding="utf-8")) if mpath.exists() else {}
+    except (OSError, ValueError):
+        mappings = {}
     merged: dict[str, MergedKeyword] = {}
     brands: set[str] = set()
     files_info = []
     for path in raw_files(raw_dir):
         hint = {"poe": "poe", "top_search_terms": "tst", "sqp": "sqp"}.get(path.parent.name.lower(), "other")
         try:
-            rows, seen = parse_file(path, hint)
+            rel = str(path.relative_to(raw_dir)).replace("\\", "/")
+            rows, seen = parse_file(path, hint, mappings.get(rel))
         except Exception as exc:  # a broken file must not stop the others
             files_info.append({"file": str(path.relative_to(raw_dir)), "rows": 0, "error": str(exc)})
             continue

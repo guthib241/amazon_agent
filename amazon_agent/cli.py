@@ -115,6 +115,34 @@ def cmd_run(args):
     return 0
 
 
+def cmd_bench(args):
+    settings, ledger, llm = _setup(args)
+    if not settings.api_key:
+        print("The test bench needs the API key. Add it in the control panel (Settings) first.")
+        return 1
+    from . import bench
+
+    if not args.no_sandbox:
+        from . import sandbox
+
+        sandbox.install(data_dir=settings.data_dir)
+    if not args.unattended:
+        print(f"Test bench: about {sum(len(p['terms']) for p in bench.PRODUCTS)} sample searches, "
+              f"expected cost under ${bench.estimate_usd(settings):.2f}.")
+    try:
+        r = bench.run_job(settings, ledger, llm)
+    except AlreadyRunning as exc:
+        print(exc)
+        return 0
+    if not args.unattended:
+        print(f"\nScore: {r['score']}% of searches used or skipped correctly (AI model alone: {r['score_ai_alone']}%)")
+        print(f"Labels right: {r['label_accuracy']}%   other brands found: {r['brand_detection']}%")
+        print(f"Wrongly used: {r['wrongly_used']}   wrongly skipped: {r['wrongly_skipped']}   cost ${r['cost_usd']:.4f}")
+        for m in r["mistakes"][:20]:
+            print(f"  - {m['search']!r}: should {m['should']}, agent {m['did']} (AI said {m['ai_label']})")
+    return 0
+
+
 def cmd_ui(args):
     from .ui.server import serve
 
@@ -299,6 +327,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--unattended", action="store_true", help="scheduled mode: never asks questions")
     s.add_argument("--no-sandbox", action="store_true", help="turn the sandbox off (for troubleshooting only)")
     s.set_defaults(func=cmd_run)
+
+    s = sub.add_parser("bench", help="test how well the agent sorts keywords on known answers (costs a few cents)")
+    s.add_argument("--unattended", action="store_true", help=argparse.SUPPRESS)
+    s.add_argument("--no-sandbox", action="store_true", help="turn the sandbox off (for troubleshooting only)")
+    s.set_defaults(func=cmd_bench)
 
     s = sub.add_parser("ui", help="open the control panel in your browser (this PC only)")
     s.add_argument("--port", type=int, default=8765)

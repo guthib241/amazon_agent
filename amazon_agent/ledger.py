@@ -387,6 +387,60 @@ class Ledger:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def spending_by_day(self, days: int = 30) -> list[dict]:
+        """One row per local day with spending (worst case for calls still open), oldest first."""
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT day, model,
+                          SUM(CASE WHEN status IN ('reserved','unknown_charge') THEN reserved_usd ELSE cost_usd END) AS usd,
+                          COUNT(*) AS calls
+                   FROM llm_calls GROUP BY day, model ORDER BY day DESC LIMIT ?""", (days * 6,)).fetchall()
+        by_day: dict[str, dict] = {}
+        for r in rows:
+            d = by_day.setdefault(r["day"], {"day": r["day"], "usd": 0.0, "calls": 0, "by_model": {}})
+            d["usd"] += r["usd"] or 0
+            d["calls"] += r["calls"] or 0
+            d["by_model"][r["model"]] = round(r["usd"] or 0, 6)
+        out = sorted(by_day.values(), key=lambda d: d["day"])[-days:]
+        for d in out:
+            d["usd"] = round(d["usd"], 6)
+        return out
+
+    def activity_search(self, query: str, limit: int = 200, kinds: tuple[str, ...] = ()) -> list[dict]:
+        """Search the whole activity history (newest first), by words in the text or detail."""
+        sql = "SELECT * FROM activity WHERE 1=1"
+        args: list = []
+        for word in (query or "").split()[:6]:
+            sql += " AND (text LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\' OR product LIKE ? ESCAPE '\\')"
+            pat = "%" + word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            args += [pat, pat, pat]
+        if kinds:
+            sql += f" AND kind IN ({','.join('?' * len(kinds))})"
+            args += list(kinds)
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]
+
+    def integrity_ok(self) -> bool:
+        with self._lock:
+            row = self._conn.execute("PRAGMA quick_check").fetchone()
+        return bool(row) and row[0] == "ok"
+
+    def backup_to(self, target: Path) -> None:
+        """Consistent copy of the ledger, safe while a run is writing (SQLite backup API)."""
+        import sqlite3
+
+        target = Path(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        dest = sqlite3.connect(str(target))
+        try:
+            with self._lock:
+                self._conn.backup(dest)
+        finally:
+            dest.close()
+
     def spending_by_purpose(self) -> list[dict]:
         with self._lock:
             rows = self._conn.execute(

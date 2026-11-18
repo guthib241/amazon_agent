@@ -40,7 +40,7 @@ Full plan: `docs/plan.md`.
 7. Click **Run now** and watch each step in **Activity**. When the drafts are ready, open **Drafts**, approve one, paste it into Seller Central yourself, then mark it as published on **History**.
 8. Optional: **Settings > Schedule** runs the agent every night and after you log on, and catches up on missed runs.
 
-Everything also works from the command line: `agent.bat new | run | status | approve | budget | pause | resume | doctor`.
+Everything also works from the command line: `agent.bat new | run | status | approve | budget | bench | pause | resume | doctor`.
 
 ### The control panel
 
@@ -62,6 +62,24 @@ Everything also works from the command line: `agent.bat new | run | status | app
 - **Half-price mode** (Settings): overnight requests use Anthropic's batch service at half price; progress is saved, so a restart collects the same answer without paying twice.
 - **Less manual work:** draft editor with live rule checks, copy buttons per field, Downloads-folder watcher with an inbox, Search Query Performance and Business Report import, "Download approved listings" spreadsheet, desktop alerts, cost preview before each run.
 - **Amazon connection (read-only, optional):** with your SP-API keys, the agent fetches Search Query Performance for your ASINs every week. It never changes anything on Amazon. Built and tested against a simulated Amazon; not yet tried with real Amazon keys.
+
+### Version 0.5: check the agent's work, and steer it
+
+- **Test bench** (Agent page, or `agent.bat bench`): about 110 sample searches for 4 made-up products in English, German and Japanese, with the answers a careful seller would accept. It runs your real models once (under $0.20; repeats reuse saved answers) and shows the share sorted correctly, searches wrongly used or wrongly skipped, and every mistake. Run it after adding your API key, and again after changing models.
+- **Misleading-keyword guard:** plain code (no AI) refuses searches that ask for a material, colour, audience or device model your product card says it isn't ("glass water bottle" for a steel bottle, "iPhone 16 Pro case" for an iPhone 16 case). Broader words are allowed ("metal" for steel, "green" for sage green).
+- **Second opinion:** the writing model re-checks the 30 keywords most likely to reach your title; when the two models disagree, the more careful answer wins. Once per keyword, about 1 to 3 cents per product. Switch it off in Settings.
+- **Names your product works with** ("iPhone 16" on a case) are no longer treated as other brands.
+- **Keyword explorer** (Keywords tab): every keyword with search, filters (used, not used, pinned, blocked, misleading, other brands) and sorting. **Pin** a keyword to put it in every draft or **block** it. Pins can't break Amazon's rules: other brands and facts your card doesn't state stay out.
+- **File check** (Keyword files tab): see which columns the agent reads from a file and choose them yourself if it guessed wrong. Report-title lines above the table and stray one-letter values are skipped automatically.
+- **Things to check** (Overview): warnings when results look wrong, such as few keywords fitting, files in another language, or keyword files more than 4 weeks old.
+- **Drafts:** phone preview (what a phone shows of the title in search results), and a grid of your top 20 searches showing where each one appears in each draft (title, bullets, backend or missing).
+- **History:** charts of sessions, units and conversion with a line on each publish date, and a word-by-word comparison of any two drafts.
+- **Home:** a getting-started checklist. **Agent:** spending per day for 30 days. **Activity:** search the whole history, or show problems only.
+- **Settings:** health check (Python, disk space, database, key, spending, backup age) and **backups**: a zip of your products, settings and progress, the last 5 kept, with download links. Larger text option. Small **?** buttons explain terms like search rank or backend search terms.
+
+### Backups
+
+Settings > Health and backups > **Make a backup** writes `data/backups/backup_<date>.zip`. It leaves out saved AI answers (they can be asked again) and logs. To restore, close the agent and unzip the backup into your `data` folder.
 
 ### Sandbox and privacy
 
@@ -102,7 +120,9 @@ amazon_agent/
 │   ├── ai_tasks.py            every AI instruction and answer format
 │   ├── stores.py              23 stores: title limits, backend bytes, languages
 │   ├── product/               product card, intake wizard
-│   ├── keywords/              importers (POE, Top Search Terms, lists), relevance, scoring, groups, backend packing
+│   ├── keywords/              importers (POE, Top Search Terms, lists), relevance, second opinion, scoring, groups,
+│   │                          backend packing, misleading-keyword guard (attributes.py), quality alarms (quality.py)
+│   ├── bench.py               test bench: sample searches with known answers
 │   ├── listing/               rule checker, writer + repair ladder, export, approval and logs
 │   └── crossproduct.py        your own products competing for one keyword
 ├── scripts/                   Windows setup and scheduled task
@@ -119,6 +139,7 @@ amazon_agent/
 
 - [x] Research 1-5, policies index, compliance rules
 - [x] Version 0.1 of the agent (phase 1, offline brain): intake, seed terms, importers, relevance, scoring, intent groups, brand-first writer with 3 variants, rule checker with repair ladder, Opus review, approval, version and metrics logs, cross-product check, resume after restart, $100 hard cap, Windows scheduled task
+- [x] Version 0.5: test bench, misleading-keyword guard, second opinion, keyword explorer with pins and blocks, file check, quality alarms, phone preview, coverage grid, draft comparison, results and spending charts, health check and backups, getting-started checklist, activity search, glossary tips, larger text
 - [x] Version 0.4: smarter scoring (opportunity, coverage, SQP), free fixes, half-price mode, parallel checks, draft reuse, editor, Downloads watcher, Business Reports, export, alerts, read-only SP-API foundation
 - [x] Version 0.3: automation switches (auto mode) and the Agent page (jobs, models, costs)
 - [x] Control panel (version 0.2): live activity, progress and spending bars, first-start key setup in Windows Credential Manager, settings, drafts and approval, sandboxed worker

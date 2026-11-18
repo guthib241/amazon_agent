@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Callable
 
-from .. import ai_tasks
+from .. import activity, ai_tasks
 from ..keywords.brain import Stopped, pack_backend
 from ..llm import LLM
 from ..logs import get_logger
@@ -39,6 +39,17 @@ def finish_variant(v: dict, *, card: dict, store: StoreRules, scored: list[dict]
     return v
 
 
+def _report_variant(act, v: dict, store: StoreRules) -> None:
+    r = v["report"]
+    title = f"title {r['stats']['title_chars']} of {store.title_max_chars} characters"
+    if r["ok"]:
+        act.info(f"Draft {v['label']} passes every rule ({title})")
+    else:
+        n = len(r["errors"])
+        act.warn(f"Draft {v['label']} breaks {n} rule{'s' if n != 1 else ''}",
+                 "; ".join(f"{e['field']}: {e['message']}" for e in r["errors"]))
+
+
 def _problems(v: dict) -> list[str]:
     return [f"{e['field']}: {e['message']}" for e in v["report"]["errors"]]
 
@@ -56,6 +67,9 @@ def write_drafts(*, llm: LLM, card: dict, store: StoreRules, plan: dict, scored:
         v["repairs"] = []
         variants.append(finish_variant(v, card=c, store=store, scored=scored, brands=brands))
 
+    act = activity.current()
+    for v in variants:
+        _report_variant(act, v, store)
     ladder = ["main", "main"] + (["strong"] if llm.has_strong() else [])
     for tier in ladder:
         failing = [i for i, v in enumerate(variants) if not v["report"]["ok"]]
@@ -66,6 +80,7 @@ def write_drafts(*, llm: LLM, card: dict, store: StoreRules, plan: dict, scored:
                 raise Stopped("paused during listing repair")
             v = variants[i]
             problems = _problems(v)
+            act.info(f"Fixing draft {v['label']} with {activity.model_name(llm.model_for(tier))}")
             draft = {k: v[k] for k in ("label", "title", "item_highlights", "bullets", "description", "keywords_used", "notes")
                      if k in v}
             fixed = ai_tasks.repair_listing(llm, facts=facts, brand=c["brand"], store=store, language=c["language"],
@@ -73,6 +88,7 @@ def write_drafts(*, llm: LLM, card: dict, store: StoreRules, plan: dict, scored:
             fixed["label"] = v["label"]
             fixed["repairs"] = v["repairs"] + [{"model_tier": tier, "model": llm.model_for(tier), "problems": problems}]
             variants[i] = finish_variant(fixed, card=c, store=store, scored=scored, brands=brands)
+            _report_variant(act, variants[i], store)
             log.info("%s variant %s repaired with %s: %d errors left", product, v["label"], tier,
                      len(variants[i]["report"]["errors"]))
     for v in variants:

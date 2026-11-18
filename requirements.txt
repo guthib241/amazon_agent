@@ -2,4 +2,5 @@ anthropic>=2.10,<3
 python-dotenv>=1.0
 PyYAML>=6.0
 openpyxl>=3.1
+keyring>=25
 pytest>=8

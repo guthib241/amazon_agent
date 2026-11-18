@@ -36,16 +36,13 @@ if (-not (Test-Path ".venv\Scripts\python.exe")) {
 & ".venv\Scripts\python.exe" -m pip install -r requirements.txt --quiet
 Write-Host "Packages installed."
 
-# 3. Settings file (secrets stay on this PC)
+# 3. Settings file for advanced options (the API key itself is entered in the app and kept in
+#    Windows Credential Manager, not in this file)
 if (-not (Test-Path ".env")) {
     Copy-Item ".env.example" ".env"
-    Write-Host "Created .env. Paste your Anthropic API key after LLM_API_KEY= and save." -ForegroundColor Yellow
-    Start-Process notepad.exe ".env"
 }
 
 & ".venv\Scripts\python.exe" -m amazon_agent doctor
 Write-Host ""
-Write-Host "Next:"
-Write-Host "  1. Put your key in .env (LLM_API_KEY=...) and save. Check it: agent.bat doctor --ping"
-Write-Host "  2. Add a product:      agent.bat new"
-Write-Host "  3. Schedule nightly:   scripts\install_windows_task.bat"
+Write-Host "Next: double-click 'Start amazon_agent.bat'. Your browser opens the control panel,"
+Write-Host "which asks for your Anthropic API key the first time."

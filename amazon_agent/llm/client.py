@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Protocol
 
+from .. import activity
 from ..config import Settings, check_model_allowed
 from ..fsutil import atomic_write_json, read_json, sha256_obj
 from ..ledger import BudgetExceeded, Ledger
@@ -162,7 +163,7 @@ class LLM:
     def _get_transport(self) -> Transport:
         if self._transport is None:
             if not self.settings.llm_enabled:
-                raise LLMUnavailable("No AI model key: put LLM_API_KEY in the .env file on your PC (option B).")
+                raise LLMUnavailable("No AI model key: add your Anthropic API key in Settings.")
             self._transport = AnthropicTransport(self.settings.api_key, self.settings.request_timeout_s)
         return self._transport
 
@@ -209,6 +210,8 @@ class LLM:
                     data = parse_json_text(cached["text"])
                     check(data, schema)
                     self.ledger.record_cache_hit(model=model, product=product, step=step, purpose=purpose, cache_key=cache_key)
+                    activity.current().emit("ai_done", f"Used a saved answer to {activity.purpose_text(purpose)} (no cost)",
+                                            cost_usd=0.0)
                     return data
                 except (json.JSONDecodeError, SchemaError) as exc:
                     last_error = exc
@@ -265,6 +268,10 @@ class LLM:
                 budget_total=self.settings.budget_total_usd, budget_daily=self.settings.budget_daily_usd,
                 product=product, step=step, purpose=purpose, cache_key=cache_key,
             )
+            act = activity.current()
+            act.emit("ai_start", f"Asked {activity.model_name(model)} to {activity.purpose_text(purpose)}",
+                     detail=f"{model}; at most ${worst:.4f} for this call")
+            started = time.monotonic()
             try:
                 resp = transport(request, purpose)
             except _TransportNoAnswer as exc:
@@ -279,9 +286,11 @@ class LLM:
                     continue
                 if exc.kind == "out_of_credit":
                     self.blocked_reason = f"AI account is out of credit or at its spend limit: {exc}"
+                    act.error("Your Anthropic account is out of credit or at its spend limit.", str(exc))
                     raise LLMFatalError(self.blocked_reason) from exc
                 if exc.kind == "fatal":
-                    self.blocked_reason = f"AI key refused (check LLM_API_KEY in .env): {exc}"
+                    self.blocked_reason = f"AI key refused (check the API key in Settings): {exc}"
+                    act.error("The AI service refused the API key. Check it in Settings.", str(exc))
                     raise LLMFatalError(self.blocked_reason) from exc
                 if exc.kind in ("bad_request", "format_unsupported"):
                     raise LLMFatalError(f"{purpose}: request rejected: {exc}") from exc
@@ -290,14 +299,22 @@ class LLM:
             else:
                 cost = pricing.actual_cost(model, resp.usage)
                 self.ledger.settle_llm(call_id, status="done", cost_usd=cost, usage=resp.usage)
+                u = resp.usage
+                act.emit("ai_done", f"{activity.model_name(model)} answered in {time.monotonic() - started:.1f} s",
+                         detail=f"{int(u.get('input_tokens') or 0) + int(u.get('cache_read_input_tokens') or 0) + int(u.get('cache_creation_input_tokens') or 0):,} tokens in, "
+                                f"{int(u.get('output_tokens') or 0):,} out",
+                         cost_usd=cost)
                 log.info("AI call %s model=%s cost=$%.5f in=%s out=%s", purpose, model, cost,
                          resp.usage.get("input_tokens"), resp.usage.get("output_tokens"))
                 self._maybe_warn_budget()
                 return resp
             if attempt >= len(delays):
+                act.error("Could not reach the AI service after several tries. The next run will try again.", str(err))
                 raise err
             wait = max(delays[attempt], retry_after or 0)
             attempt += 1
+            act.warn(f"Can't reach the AI service right now. Trying again in {int(wait)} s "
+                     f"(try {attempt + 1} of {len(delays) + 1})", str(err))
             log.warning("%s; retry %d in %ss", err, attempt, wait)
             self._sleep(wait)
 

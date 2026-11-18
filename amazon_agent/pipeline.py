@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import ai_tasks
+from . import activity, ai_tasks
 from .config import Settings
 from .fsutil import (
     SingleInstanceLock,
@@ -81,7 +81,7 @@ class Ctx:
 
     def need_llm(self) -> LLM:
         if self.llm is None or not self.llm.available:
-            raise LLMUnavailable("This step needs the AI model: put LLM_API_KEY in the .env file on your PC.")
+            raise LLMUnavailable("This step needs the AI model: add your Anthropic API key in Settings.")
         return self.llm
 
 
@@ -119,7 +119,7 @@ class CardStep(Step):
         if missing:
             return StepResult("waiting_user", "Product card needs: " + "; ".join(missing)
                               + f" (edit {ctx.pdir / 'product_card.yaml'})")
-        return StepResult("done", "product card complete")
+        return StepResult("done", "Product card is complete")
 
 
 CHECKLIST = """KEYWORD FILES TO DOWNLOAD FOR: {product} ({store})
@@ -161,7 +161,7 @@ class SeedsStep(Step):
             text = CHECKLIST.format(product=ctx.product, store=store.domain, raw=str(ctx.pdir / "raw"),
                                     seeds="\n".join(f"  - {s}" for s in c["seed_words"]))
             atomic_write_text(ctx.pdir / "DOWNLOAD_CHECKLIST.txt", text)
-            return StepResult("done", f"{len(c['seed_words'])} seed terms confirmed")
+            return StepResult("done", f"{len(c['seed_words'])} seed search terms confirmed")
         sugg_path = _p(ctx, "seed_suggestions.json")
         saved = read_json(sugg_path, {}) or {}
         if saved.get("facts_hash") != facts_hash(c) and ctx.llm is not None and ctx.llm.available:
@@ -183,7 +183,7 @@ class FilesStep(Step):
         files = raw_files(ctx.pdir / "raw")
         if not files:
             return StepResult("waiting_user", f"Download keyword files: see {ctx.pdir / 'DOWNLOAD_CHECKLIST.txt'}")
-        return StepResult("done", f"{len(files)} keyword file(s) found")
+        return StepResult("done", f"Found {len(files)} keyword file{'s' if len(files) != 1 else ''}")
 
 
 class ImportStep(Step):
@@ -207,8 +207,15 @@ class ImportStep(Step):
         atomic_write_csv(_p(ctx, "keywords_merged.csv"), header, table)
         stamp = datetime.now().strftime("%Y%m%d-%H%M")
         atomic_write_csv(_p(ctx, f"history/keywords_merged_{stamp}.csv"), header, table)
+        kinds = {"poe": "Product Opportunity Explorer", "tst": "Top Search Terms", "other": "your own list"}
+        for f in files_info:
+            if f.get("error"):
+                activity.current().warn(f"Could not read {f['file']}", f["error"])
+            else:
+                activity.current().info(f"Read {f['file'].split('/')[-1]}: {f['rows']} keywords ({kinds.get(f.get('type'), 'list')})")
         bad = [f for f in files_info if f.get("error")]
-        msg = f"{len(rows)} unique keywords from {len(files_info) - len(bad)} file(s)"
+        n_ok = len(files_info) - len(bad)
+        msg = f"{len(rows)} different keywords from {n_ok} file{'s' if n_ok != 1 else ''}"
         if bad:
             msg += "; could not read: " + ", ".join(f["file"] for f in bad)
         if not rows:
@@ -235,7 +242,9 @@ class RelevanceStep(Step):
             counts[lab] = counts.get(lab, 0) + 1
         if counts.get("unjudged"):
             raise LLMBadOutput(f"{counts['unjudged']} keywords got no answer; will ask again")
-        return StepResult("done", ", ".join(f"{k}: {v}" for k, v in sorted(counts.items())))
+        names = {"exact": "fit exactly", "close": "fit closely", "loose": "fit partly", "unrelated": "don't fit",
+                 "wrong_attribute": "describe something your product isn't"}
+        return StepResult("done", ", ".join(f"{v} {names.get(k, k)}" for k, v in sorted(counts.items(), key=lambda x: -x[1])))
 
 
 class ScoreStep(Step):
@@ -263,7 +272,7 @@ class ScoreStep(Step):
         n_ok = sum(1 for k in scored if k["eligible"])
         if n_ok == 0:
             return StepResult("waiting_user", "No usable keywords after filtering; check the files and the product card")
-        return StepResult("done", f"{n_ok} usable of {len(scored)} keywords; {len(brands)} other brands blocked")
+        return StepResult("done", f"{n_ok} of {len(scored)} keywords are usable; {len(brands)} other brands kept out")
 
 
 class PlanStep(Step):
@@ -285,7 +294,11 @@ class PlanStep(Step):
         atomic_write_csv(_p(ctx, "badge_targets.csv"), ["target_query", "volume", "search_frequency_rank", "score"], [
             [t, by_term.get(t, {}).get("volume"), by_term.get(t, {}).get("sfr"), by_term.get(t, {}).get("score")]
             for t in plan.get("target_phrases", [])])
-        return StepResult("done", f"{len(groups)} intent groups; {len(plan.get('target_phrases', []))} long-tail targets")
+        if groups:
+            activity.current().info("Shopper intents: " + ", ".join(g["name"] for g in groups[:8]))
+        if plan.get("target_phrases"):
+            activity.current().info("Long-tail targets for Amazon's Choice: " + ", ".join(plan["target_phrases"]))
+        return StepResult("done", f"{len(groups)} shopper intents, {len(plan.get('target_phrases', []))} long-tail targets")
 
 
 def _version_for(ctx: Ctx, fingerprint: str) -> str:
@@ -333,8 +346,8 @@ class WriteStep(Step):
         atomic_write_json(vdir / "variants.json", {"version": version, "created_at": datetime.now().isoformat(timespec="seconds"),
                                                    "store": store.domain, "model_main": ctx.settings.model_main,
                                                    "variants": variants})
-        status = ", ".join(f"{v['label']} {v['status']}" for v in variants)
-        return StepResult("done", f"draft {version}: {status}")
+        ok = sum(1 for v in variants if v["status"] == "ok")
+        return StepResult("done", f"Draft {version}: {ok} of {len(variants)} pass every rule")
 
 
 class ReviewStep(Step):
@@ -369,8 +382,11 @@ class ReviewStep(Step):
         atomic_write_text(vdir / "REVIEW_ME.md", review_report(
             product=ctx.product, version=version, store=store, brand=card["brand"], variants=data["variants"],
             plan=read_json(_p(ctx, "keyword_plan.json"), {}), review=review, excluded=excluded, cost_note=cost_note))
-        rec = f"; reviewer recommends {review['recommended']}" if review else ""
-        return StepResult("done", f"REVIEW_ME.md ready for {version}{rec}")
+        if review:
+            activity.current().info(f"{activity.model_name(ctx.settings.model_strong)} recommends draft {review['recommended']}",
+                                    review.get("reason", ""))
+        rec = f"; the review recommends draft {review['recommended']}" if review else ""
+        return StepResult("done", f"Draft {version} checked{rec}")
 
 
 class ApprovalStep(Step):
@@ -383,9 +399,9 @@ class ApprovalStep(Step):
         version = latest_version(ctx.pdir)
         rows = read_csv_dicts(ctx.pdir / "log" / "listing_versions.csv")
         if any(r.get("draft_version") == version for r in rows):
-            return StepResult("done", f"{version} approved")
-        return StepResult("waiting_user", f"Draft {version} is ready: read {ctx.drafts / version / 'REVIEW_ME.md'}, "
-                                          f"then run: amazon_agent approve {ctx.product}")
+            return StepResult("done", f"Draft {version} approved")
+        return StepResult("waiting_user", f"Draft {version} is ready for you to approve "
+                                          f"(Drafts tab, or: amazon_agent approve {ctx.product})")
 
 
 STEPS: list[Step] = [CardStep(), SeedsStep(), FilesStep(), ImportStep(), RelevanceStep(), ScoreStep(), PlanStep(),
@@ -415,30 +431,46 @@ def run_product(ctx: Ctx) -> tuple[str, str]:
                 return "failed", f"{step.name}: {row.message} (after fixing, run: amazon_agent retry {ctx.product})"
         attempts = led.start_step(ctx.product, step.name, fp)
         ctx.say(f"  {ctx.product}: {step.name}...")
+        act = activity.current()
+        act.context(ctx.product, step.name)
+        act.emit("step_start", activity.STEP_TEXT.get(step.name, step.name), done=STEP_NAMES.index(step.name),
+                 total=len(STEP_NAMES))
         try:
             res = step.run(ctx)
         except brain.Stopped as exc:
             led.finish_step(ctx.product, step.name, "pending", str(exc))
+            act.wait("Paused. Press Resume to continue from here.")
             return "paused", str(exc)
         except BudgetExceeded as exc:
             led.finish_step(ctx.product, step.name, "retry_later", str(exc))
             led.event("budget_stop", str(exc), ctx.product)
+            act.error("Stopped at the spending limit. Nothing was sent.", str(exc))
             return "budget", str(exc)
         except LLMUnavailable as exc:
             led.finish_step(ctx.product, step.name, "waiting_user", str(exc))
+            act.wait("Waiting for you: add your Anthropic API key in Settings.")
             return "waiting_user", str(exc)
         except LLMTemporaryError as exc:
             led.finish_step(ctx.product, step.name, "retry_later", str(exc))
+            act.error("Couldn't connect to the AI service. The next run will continue from this step.", str(exc))
             return "retry_later", str(exc)
         except LLMFatalError as exc:
             led.finish_step(ctx.product, step.name, "failed", str(exc))
             led.event("llm_fatal", str(exc), ctx.product)
+            act.error("The AI service refused the request. Check your API key and credit in Settings.", str(exc))
             return "failed", str(exc)
         except Exception as exc:  # unexpected: log it, retry on the next run, give up after MAX_ATTEMPTS
             log.error("%s/%s failed: %s\n%s", ctx.product, step.name, exc, traceback.format_exc())
             status = "failed" if attempts >= MAX_ATTEMPTS else "retry_later"
             led.finish_step(ctx.product, step.name, status, f"{type(exc).__name__}: {exc}")
+            act.error(f"Something went wrong while {activity.STEP_TEXT.get(step.name, step.name).lower()}."
+                      + (" The next run will try again." if status == "retry_later" else " Use Retry after fixing it."),
+                      f"{type(exc).__name__}: {exc}")
             return status, f"{step.name}: {exc}"
+        if res.status == "done":
+            act.emit("step_done", res.message, done=STEP_NAMES.index(step.name) + 1, total=len(STEP_NAMES))
+        else:
+            act.wait(res.message)
         led.finish_step(ctx.product, step.name, res.status, res.message)
         led.event(f"step_{res.status}", f"{step.name}: {res.message}", ctx.product)
         log.info("%s/%s -> %s: %s", ctx.product, step.name, res.status, res.message)
@@ -458,9 +490,12 @@ def last_known_state(ledger: Ledger, slug: str) -> tuple[str, str]:
     for name in STEP_NAMES:
         r = rows.get(name)
         if r is None:
-            return "not started", f"{name} not started"
+            return "not started", "Not started yet"
         if r.status != "done":
-            return r.status, f"{name}: {r.message or ''}"
+            if r.status == "waiting_user":
+                return r.status, r.message or ""
+            label = activity.STEP_TEXT.get(name, name)
+            return r.status, f"{label}: {r.message or r.status.replace('_', ' ')}"
     return "complete", "all steps done"
 
 
@@ -513,23 +548,48 @@ def run_all(settings: Settings, ledger: Ledger, llm: LLM | None, products: list[
         if unknown:
             ledger.event("budget_note", f"{unknown} AI call(s) were in flight at the interruption; counted at worst case")
         run_id = ledger.start_run(mode)
+        act = activity.Activity(ledger, run_id)
+        previous = activity.current()
+        activity.use(act)
+        act.start_heartbeat()
         results: dict[str, tuple[str, str]] = {}
         status = "ok"
+        todo = products or list_products(settings)
+        act.emit("run_start", f"Started a {'scheduled' if mode == 'scheduled' else 'new'} run for "
+                              f"{len(todo)} product{'s' if len(todo) != 1 else ''}", done=0, total=len(todo))
+        if interrupted:
+            act.info("The last run was interrupted. Continuing where it stopped.")
         try:
-            for slug in products or list_products(settings):
+            for i, slug in enumerate(todo):
                 if settings.stop_file.exists():
                     results[slug] = ("paused", "STOP file present")
                     status = "paused"
                     continue
+                act.context(slug, None)
+                try:
+                    pname = load_card(settings.products_dir / slug)["product_name"] or slug
+                except Exception:
+                    pname = slug
+                act.emit("product_start", f"Working on {pname}", done=i, total=len(todo))
                 ctx = Ctx(settings=settings, ledger=ledger, llm=llm, product=slug, say=say)
                 results[slug] = run_product(ctx)
                 say(f"{slug}: {results[slug][0]} - {results[slug][1]}")
+            act.context(None, None)
             for n in freshness_reminders(settings, ledger):
                 say("Reminder: " + n)
+                act.warn(n)
         except BaseException:
             status = "crashed"
             raise
         finally:
+            act.context(None, None)
+            spent = ledger.committed_total()
+            if status != "crashed":
+                act.emit("run_end", "Run finished" if status == "ok" else "Run paused",
+                         detail=f"AI spending so far: ${spent:.4f} of ${settings.budget_total_usd:.2f}",
+                         done=len(todo), total=len(todo))
+            act.stop_heartbeat()
+            activity.use(previous if previous is not activity._default else None)
             write_status(settings, ledger, results)
             ledger.finish_run(run_id, status, "; ".join(f"{k}={v[0]}" for k, v in results.items()))
     return results

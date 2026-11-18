@@ -1,0 +1,226 @@
+"""UI server: security checks, key storage, settings, products, uploads, approval, live stream."""
+import json
+import shutil
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+from conftest import CARD, SAMPLES
+
+from amazon_agent.ledger import Ledger
+from amazon_agent.llm import LLM
+from amazon_agent.pipeline import run_all
+from amazon_agent.ui.server import AgentUI
+from fakes import FakeTransport
+
+GOOD_KEY = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+
+@pytest.fixture
+def ui(tmp_path):
+    app = AgentUI(root=tmp_path, data_dir=tmp_path / "data", env_file=tmp_path / "no.env", transport=FakeTransport())
+    httpd = app.make_server(port=0)
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    yield app
+    httpd.shutdown()
+    httpd.server_close()
+    app.ledger.close()
+
+
+def call(app, path, method="GET", body=None, raw=None, cookie=True, header=True, host=None, ctype=None):
+    data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+    req = urllib.request.Request(f"http://127.0.0.1:{app.port}{path}", data=data, method=method)
+    req.add_header("Host", host or f"127.0.0.1:{app.port}")
+    if cookie:
+        req.add_header("Cookie", f"agent_token={app.token}")
+    if header and method != "GET":
+        req.add_header("X-Agent", "1")
+    if data is not None:
+        req.add_header("Content-Type", ctype or ("application/octet-stream" if raw is not None else "application/json"))
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+
+    opener = urllib.request.build_opener(NoRedirect)
+    try:
+        with opener.open(req, timeout=10) as r:
+            return r.status, r.headers, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read()
+
+
+def js(resp):
+    return json.loads(resp[2].decode())
+
+
+def test_needs_token_cookie_and_right_host(ui):
+    assert call(ui, "/api/state", cookie=False)[0] == 401
+    assert call(ui, "/?t=wrong", cookie=False)[0] == 403
+    status, headers, _ = call(ui, f"/?t={ui.token}", cookie=False)
+    assert status == 303 and "HttpOnly" in headers["Set-Cookie"] and "SameSite=Strict" in headers["Set-Cookie"]
+    assert call(ui, "/api/state", host="evil.example:80")[0] == 403          # DNS-rebinding guard
+    assert call(ui, "/api/pause", method="POST", body={}, header=False)[0] == 401  # other sites can't post
+    status, headers, _ = call(ui, "/api/state")
+    assert status == 200 and "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+
+
+def test_server_listens_on_this_pc_only(ui):
+    assert ui.httpd.server_address[0] == "127.0.0.1"
+
+
+def test_key_saved_securely_and_never_sent_back(ui, clean_env):
+    assert js(call(ui, "/api/state"))["key"]["set"] is False
+    r = call(ui, "/api/key", "POST", {"key": "not a key"})
+    assert r[0] == 400 and "sk-ant-" in js(r)["error"]
+    r = call(ui, "/api/key", "POST", {"key": GOOD_KEY, "test": True})
+    assert r[0] == 200, r[2]
+    assert clean_env.get_password("amazon_agent", "anthropic_api_key") == GOOD_KEY
+    raw = call(ui, "/api/state")[2].decode()
+    assert GOOD_KEY not in raw
+    st = json.loads(raw)
+    assert st["key"]["set"] and st["key"]["masked"].endswith(GOOD_KEY[-4:]) and st["key"]["source"] == "secure store"
+    assert call(ui, "/api/key/test", "POST", {})[0] == 200
+    assert call(ui, "/api/key/delete", "POST", {})[0] == 200
+    assert js(call(ui, "/api/state"))["key"]["set"] is False
+
+
+def test_bad_key_is_not_saved(ui, clean_env):
+    ui.transport.fail_kinds = ["fatal"]
+    r = call(ui, "/api/key", "POST", {"key": GOOD_KEY, "test": True})
+    assert r[0] == 400 and "refused" in js(r)["error"]
+    assert clean_env.get_password("amazon_agent", "anthropic_api_key") is None
+
+
+def test_settings_rules(ui):
+    assert call(ui, "/api/settings", "POST", {"model_strong": "claude-fable-5-2"})[0] == 400
+    assert call(ui, "/api/settings", "POST", {"budget_total_usd": 500})[0] == 400
+    assert call(ui, "/api/settings", "POST", {"model_main": "gpt-5"})[0] == 400
+    r = call(ui, "/api/settings", "POST", {"budget_total_usd": 40, "budget_daily_usd": 5, "model_strong": "off"})
+    assert r[0] == 200
+    st = js(call(ui, "/api/state"))
+    assert st["budget"]["limit"] == 40 and st["budget"]["day_limit"] == 5 and st["settings"]["model_strong"] == ""
+    assert "claude-fable-5-2" not in st["settings"]["choices"]
+
+
+def test_product_create_upload_and_file_safety(ui):
+    r = call(ui, "/api/products", "POST", {"card": {"brand": "Trailo"}})
+    assert r[0] == 400 and "Still needed" in js(r)["error"]
+    r = call(ui, "/api/products", "POST", {"card": CARD})
+    assert r[0] == 200
+    slug = js(r)["slug"]
+    data = (SAMPLES / "poe_search_terms.csv").read_bytes()
+    assert call(ui, f"/api/products/{slug}/files?kind=poe&name=poe.csv", "POST", raw=data)[0] == 200
+    # a sneaky file name stays inside the product's raw folder
+    assert call(ui, f"/api/products/{slug}/files?kind=poe&name=..%2F..%2Fevil.csv", "POST", raw=b"keyword\nx\n")[0] == 200
+    pdir = ui.settings().products_dir / slug
+    assert (pdir / "raw" / "poe" / "poe.csv").exists() and (pdir / "raw" / "poe" / "evil.csv").exists()
+    assert not (pdir / "evil.csv").exists()
+    assert call(ui, f"/api/products/{slug}/files?kind=poe&name=run.exe", "POST", raw=b"MZ")[0] == 400
+    assert call(ui, f"/api/products/{slug}/files?kind=../x&name=a.csv", "POST", raw=b"a")[0] == 400
+    assert call(ui, f"/api/products/{slug}/files/delete", "POST", {"path": "../product_card.yaml"})[0] == 400
+    assert (pdir / "product_card.yaml").exists()
+    d = js(call(ui, f"/api/products/{slug}"))
+    assert {f["name"] for f in d["files"]} == {"poe.csv", "evil.csv"}
+
+
+def test_seeds_and_extract_use_the_ai_and_show_in_activity(ui, clean_env):
+    clean_env.set_password("amazon_agent", "anthropic_api_key", GOOD_KEY)
+    r = call(ui, "/api/products/extract", "POST", {"notes": "750 ml insulated steel bottle, BPA free", "language": "en"})
+    assert r[0] == 200 and js(r)["fields"]["size_or_capacity"] == "750 ml"
+    slug = js(call(ui, "/api/products", "POST", {"card": dict(CARD, seed_words=[])}))["slug"]
+    r = call(ui, f"/api/products/{slug}/seeds/suggest", "POST", {})
+    assert r[0] == 200 and js(r)["seeds"]
+    assert call(ui, f"/api/products/{slug}/seeds", "POST", {"seeds": ["insulated water bottle"]})[0] == 200
+    feed = js(call(ui, "/api/activity"))
+    assert any(a["kind"] == "ai_done" and a["cost_usd"] for a in feed)
+
+
+def test_approve_and_publish_through_ui(ui):
+    s = ui.settings()
+    slug = js(call(ui, "/api/products", "POST", {"card": CARD}))["slug"]
+    pdir = s.products_dir / slug
+    for f, d in (("poe_search_terms.csv", "poe"), ("tst_week46.csv", "top_search_terms")):
+        shutil.copy(SAMPLES / f, pdir / "raw" / d)
+    run_all(s, ui.ledger, LLM(s, ui.ledger, transport=FakeTransport()))
+    d = js(call(ui, f"/api/products/{slug}"))
+    assert d["drafts"]["version"] == "v001" and len(d["drafts"]["variants"]) == 3
+    assert d["summary"]["next"]["tab"] == "drafts"
+    r = call(ui, f"/api/products/{slug}/approve", "POST", {"version": "v001", "label": "B", "note": "first"})
+    assert r[0] == 200 and "TITLE" in js(r)["text"]
+    assert call(ui, f"/api/products/{slug}/published", "POST", {"date": "2026-11-20"})[0] == 200
+    assert call(ui, f"/api/products/{slug}/metrics", "POST", {"date": "2026-11-27", "sessions": "120"})[0] == 200
+    d = js(call(ui, f"/api/products/{slug}"))
+    assert d["versions"][0]["published_on"] == "2026-11-20" and d["metrics"][0]["sessions"] == "120"
+
+
+def test_run_refused_while_paused(ui):
+    call(ui, "/api/products", "POST", {"card": CARD})
+    assert call(ui, "/api/pause", "POST", {})[0] == 200
+    r = call(ui, "/api/run", "POST", {})
+    assert r[0] == 409 and "Resume" in js(r)["error"]
+    assert ui.worker is None
+    assert call(ui, "/api/resume", "POST", {})[0] == 200
+
+
+def test_live_stream_sends_state_and_activity(ui):
+    ui.ledger.add_activity(run_id=None, product=None, step=None, kind="info", text="hello feed")
+    req = urllib.request.Request(f"http://127.0.0.1:{ui.port}/api/stream")
+    req.add_header("Host", f"127.0.0.1:{ui.port}")
+    req.add_header("Cookie", f"agent_token={ui.token}")
+    with urllib.request.urlopen(req, timeout=10) as r:
+        chunk = b""
+        while b"event: state" not in chunk:
+            chunk += r.read1(65536)
+    assert b"hello feed" in chunk and b"event: activity" in chunk
+
+
+SANDBOX_SCRIPT = r'''
+import os, socket, subprocess, sqlite3, sys
+sys.path.insert(0, sys.argv[1])
+from amazon_agent import sandbox
+data, outside = sys.argv[2], sys.argv[3]
+sandbox.install(data_dir=data)
+def check(name, fn):
+    try:
+        fn(); print(name, "allowed")
+    except sandbox.SandboxBlocked:
+        print(name, "blocked")
+    except Exception as e:
+        print(name, "other", type(e).__name__)
+check("write_inside", lambda: open(os.path.join(data, "x.txt"), "w").close())
+check("write_outside", lambda: open(os.path.join(outside, "x.txt"), "w").close())
+check("read_outside", lambda: open(sys.argv[0]).read())
+check("move_outside", lambda: os.replace(os.path.join(data, "x.txt"), os.path.join(outside, "y.txt")))
+check("db_outside", lambda: sqlite3.connect(os.path.join(outside, "d.sqlite")))
+check("dns_other", lambda: socket.getaddrinfo("example.com", 443))
+check("ip_other", lambda: socket.create_connection(("93.184.215.14", 443), timeout=1))
+check("program", lambda: subprocess.run([sys.executable, "-c", "print(1)"]))
+check("dns_anthropic", lambda: socket.getaddrinfo("api.anthropic.com", 443))
+'''
+
+
+def test_sandbox_blocks_everything_but_data_folder_and_anthropic(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    outside = Path(__file__).resolve().parent.parent / ".sandbox_test_outside"
+    outside.mkdir(exist_ok=True)
+    try:
+        script = tmp_path / "s.py"
+        script.write_text(SANDBOX_SCRIPT, encoding="utf-8")
+        out = subprocess.run([sys.executable, str(script), str(Path(__file__).resolve().parent.parent), str(data),
+                              str(outside)], capture_output=True, text=True, timeout=60)
+        res = dict(line.split(" ", 1) for line in out.stdout.strip().splitlines())
+        assert res["write_inside"] == "allowed"
+        assert res["read_outside"] == "allowed"
+        for k in ("write_outside", "move_outside", "db_outside", "dns_other", "ip_other", "program"):
+            assert res[k] == "blocked", (k, out.stdout, out.stderr)
+        assert res["dns_anthropic"] != "blocked"   # allowed (may still fail without internet)
+        assert not any(outside.iterdir())
+    finally:
+        shutil.rmtree(outside, ignore_errors=True)

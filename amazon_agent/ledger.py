@@ -62,6 +62,21 @@ CREATE TABLE IF NOT EXISTS jobs (
     job TEXT PRIMARY KEY,
     last_run_at TEXT
 );
+-- Live activity in plain language, for the UI feed. Written by code, never by the AI model (costs nothing).
+CREATE TABLE IF NOT EXISTS activity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    run_id INTEGER,
+    product TEXT,
+    step TEXT,
+    kind TEXT NOT NULL,                -- run_start | product_start | step_start | info | ai_start | ai_done | warn | error | wait | step_done | run_end
+    text TEXT NOT NULL,
+    detail TEXT,
+    done INTEGER,
+    total INTEGER,
+    cost_usd REAL
+);
+CREATE INDEX IF NOT EXISTS activity_run ON activity(run_id);
 -- Phase 4: every write to Amazon is recorded here BEFORE it is sent, then checked after a restart.
 CREATE TABLE IF NOT EXISTS amazon_outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -121,6 +136,11 @@ class Ledger:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=FULL")
         self._conn.executescript(SCHEMA)
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(runs)")}
+        if "heartbeat_at" not in cols:
+            self._conn.execute("ALTER TABLE runs ADD COLUMN heartbeat_at TEXT")
+        if "pid" not in cols:
+            self._conn.execute("ALTER TABLE runs ADD COLUMN pid INTEGER")
 
     def close(self) -> None:
         with self._lock:
@@ -183,9 +203,59 @@ class Ledger:
 
     # ---------- runs / events / jobs ----------
     def start_run(self, mode: str) -> int:
+        import os
+
         with self._tx() as c:
-            cur = c.execute("INSERT INTO runs(started_at, mode, status) VALUES(?,?,?)", (now_iso(), mode, "running"))
+            cur = c.execute("INSERT INTO runs(started_at, mode, status, heartbeat_at, pid) VALUES(?,?,?,?,?)",
+                            (now_iso(), mode, "running", now_iso(), os.getpid()))
             return int(cur.lastrowid)
+
+    def heartbeat(self, run_id: int) -> None:
+        with self._tx() as c:
+            c.execute("UPDATE runs SET heartbeat_at=? WHERE id=?", (now_iso(), run_id))
+
+    def live_run(self, max_age_s: int = 90) -> dict | None:
+        """The run that is working right now (status running and a recent heartbeat), or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM runs WHERE status='running' ORDER BY id DESC LIMIT 1").fetchone()
+        if not row:
+            return None
+        beat = row["heartbeat_at"] or row["started_at"]
+        try:
+            age = (datetime.now().astimezone() - datetime.fromisoformat(beat)).total_seconds()
+        except ValueError:
+            return None
+        return dict(row) if age <= max_age_s else None
+
+    def last_run(self) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+        return dict(row) if row else None
+
+    # ---------- activity ----------
+    def add_activity(self, *, run_id, product, step, kind, text, detail="", done=None, total=None,
+                     cost_usd=None) -> int:
+        with self._tx() as c:
+            cur = c.execute(
+                """INSERT INTO activity(ts, run_id, product, step, kind, text, detail, done, total, cost_usd)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (now_iso(), run_id, product, step, kind, text[:500], (detail or "")[:4000], done, total, cost_usd),
+            )
+            if run_id:
+                c.execute("UPDATE runs SET heartbeat_at=? WHERE id=?", (now_iso(), run_id))
+            return int(cur.lastrowid)
+
+    def activity_after(self, after_id: int = 0, limit: int = 300) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM activity WHERE id>? ORDER BY id LIMIT ?", (after_id, limit)).fetchall()
+        return [dict(r) for r in rows]
+
+    def activity_tail(self, limit: int = 200) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM activity ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in reversed(rows)]
 
     def finish_run(self, run_id: int, status: str, summary: str = "") -> None:
         with self._tx() as c:

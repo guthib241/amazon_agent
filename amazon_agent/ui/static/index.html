@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>amazon_agent</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="side">
+      <a class="brand" href="#/home"><span class="mark" aria-hidden="true"></span><span>amazon_agent</span></a>
+      <a class="btn primary new-product" href="#/new">New product</a>
+      <nav class="nav" aria-label="Main">
+        <a href="#/home" data-nav="home"><span class="ico" data-icon="home"></span>Home</a>
+        <a href="#/products" data-nav="products"><span class="ico" data-icon="box"></span>Products</a>
+        <a href="#/activity" data-nav="activity"><span class="ico" data-icon="pulse"></span>Activity<span class="pulse" id="nav-live" hidden></span></a>
+        <a href="#/settings" data-nav="settings"><span class="ico" data-icon="gear"></span>Settings</a>
+      </nav>
+      <div class="side-foot" id="side-status"></div>
+    </aside>
+    <main class="main">
+      <div class="topbar">
+        <div class="crumb" id="crumb"></div>
+        <div class="run-controls" id="run-controls"></div>
+      </div>
+      <div id="banner"></div>
+      <div id="page" class="page"><p class="muted loading">Connecting to the agent…</p></div>
+    </main>
+  </div>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <div id="modal-root"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

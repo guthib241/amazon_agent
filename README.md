@@ -32,15 +32,29 @@ Full plan: `docs/plan.md`.
 ## Use it on your Windows PC
 
 1. Install Python 3.11+ from python.org (tick "Add python.exe to PATH").
-2. Download this repository and double-click `scripts\setup_windows.bat`. It creates `.venv`, installs packages and opens `.env` in Notepad.
-3. In `.env`, paste your Anthropic API key after `LLM_API_KEY=` and save. Keep **auto-reload off** in the Claude Console. Check: `agent.bat doctor --ping`.
-4. Add a product: `agent.bat new`. The agent asks for the brand, the store (it never assumes one), the language, and your product notes, then shows the product card for you to check.
-5. `agent.bat run`. The agent proposes seed terms; confirm them with `agent.bat seeds <product>`. It then writes `DOWNLOAD_CHECKLIST.txt` in the product folder.
-6. Download the Product Opportunity Explorer and Top Search Terms files by hand into the product's `raw\poe\` and `raw\top_search_terms\` folders, then `agent.bat run` again (or let the nightly run do it).
-7. Read `drafts\v001\REVIEW_ME.md`, then `agent.bat approve <product>`. Paste the approved text into Seller Central yourself, then `agent.bat published <product>`.
-8. Optional: `scripts\install_windows_task.bat` runs the agent every night at 02:30 and after you log on. It catches up on missed runs and continues where it stopped.
+2. Download this repository and double-click `scripts\setup_windows.bat` once.
+3. Double-click **`Start amazon_agent.bat`**. Your browser opens the control panel (it runs on this PC only).
+4. The first time, paste your Anthropic API key. The app tests it and keeps it in **Windows Credential Manager**. Keep **auto-reload off** in the Claude Console.
+5. Click **New product**: brand, store (the agent never guesses it), language, then your notes. Check every field and save.
+6. Confirm the seed search terms, then download the Product Opportunity Explorer and Top Search Terms files from Seller Central. Drop them on the **Keyword files** tab.
+7. Click **Run now** and watch each step in **Activity**. When the drafts are ready, open **Drafts**, approve one, paste it into Seller Central yourself, then mark it as published on **History**.
+8. Optional: **Settings > Schedule** runs the agent every night and after you log on, and catches up on missed runs.
 
-Other commands: `status`, `budget`, `pause`, `resume`, `retry <product>`, `overlap`, `metrics <product>`, `list`. Progress: `data\reports\STATUS.md`. Log: `data\logs\agent.log`.
+Everything also works from the command line: `agent.bat new | run | status | approve | budget | pause | resume | doctor`.
+
+### The control panel
+
+- **Home:** the 10-step progress bar for the product that needs you, AI spending against your limit, what's waiting for you, and the live activity feed.
+- **Activity:** every step as it happens, in plain words: files read, keywords checked, which model was asked, how long it took and what it cost, and rule problems being fixed. The agent's own code writes these lines, so the feed costs no AI credits.
+- **Products:** one page per product with Overview, Keyword files, Keywords, Drafts, History and Product card tabs.
+- **Settings:** API key (test, replace, remove), models (Haiku, Sonnet, Opus only), spending limits (never above $100), what the AI model sees, schedule, sandbox, dark or light theme, pause.
+- Errors show as a banner with the fix, for example "Couldn't connect to the AI service" or "The AI service refused the API key".
+
+### Sandbox and privacy
+
+- The work runs in a **separate sandboxed process**. Its internet access is limited to api.anthropic.com, it can only write inside the `data` folder, and it can't start other programs. These limits switch on at start and can't be switched off from inside the process.
+- The control panel listens on 127.0.0.1 only and needs a fresh secret link each start. It loads nothing from the internet and never sends your key back to the browser.
+- The sandbox is a guard inside the agent's own process, not a virtual machine. For full isolation the agent can run in Docker later.
 
 ### AI model and spending (seller's rules)
 
@@ -60,9 +74,14 @@ Other commands: `status`, `budget`, `pause`, `resume`, `retry <product>`, `overl
 ```
 amazon_agent/
 ├── README.md, CLAUDE.md, .env.example, requirements.txt, pyproject.toml
+├── Start amazon_agent.bat      double-click: opens the control panel
 ├── agent.bat                  shortcut: agent.bat <command>
 ├── amazon_agent/              the agent (Python package)
 │   ├── cli.py                 commands
+│   ├── ui/                    control panel: local server + page (no outside code)
+│   ├── activity.py            plain-language live feed (written by code, no AI cost)
+│   ├── sandbox.py             worker guard rails: network, files, programs
+│   ├── keystore.py            API key in Windows Credential Manager
 │   ├── pipeline.py            per-product steps with resume
 │   ├── ledger.py              SQLite progress ledger, AI spending, audit events, Amazon outbox (phase 4)
 │   ├── config.py              settings, allowed models, $100 ceiling
@@ -87,6 +106,7 @@ amazon_agent/
 
 - [x] Research 1-5, policies index, compliance rules
 - [x] Version 0.1 of the agent (phase 1, offline brain): intake, seed terms, importers, relevance, scoring, intent groups, brand-first writer with 3 variants, rule checker with repair ladder, Opus review, approval, version and metrics logs, cross-product check, resume after restart, $100 hard cap, Windows scheduled task
+- [x] Control panel (version 0.2): live activity, progress and spending bars, first-start key setup in Windows Credential Manager, settings, drafts and approval, sandboxed worker
 - [ ] Gap: Reddit is blocked in the research environment; non-English firsthand posts with numbers are scarce
 - [ ] Phase 3: SP-API read-only (Top Search Terms, SQP, Product Type Definitions limits, weekly scorecard)
 - [ ] Phase 4: publish approved listings through the Listings Items API (outbox already in the ledger)

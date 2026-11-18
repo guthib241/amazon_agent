@@ -16,6 +16,36 @@ METRICS_HEADER = ["date", "listing_version", "sessions", "page_views", "units_or
                   "review_count", "best_sellers_rank", "badge_seen_for_target_queries", "notes"]
 
 
+class ApprovalError(ValueError):
+    pass
+
+
+def approve_variant(pdir: Path, product: str, version: str, label: str, ledger: Ledger, note: str = "",
+                    approved_by: str = "seller") -> Path:
+    """Approve one variant. Refuses variants that still break a rule. Returns the paste-ready file."""
+    vdir = pdir / "drafts" / version
+    data = read_json(vdir / "variants.json")
+    if not data:
+        raise ApprovalError(f"Draft {version} not found.")
+    variant = next((v for v in data["variants"] if v["label"] == label), None)
+    if variant is None:
+        raise ApprovalError(f"Draft {version} has no variant {label}.")
+    if variant["report"]["errors"]:
+        raise ApprovalError("This variant still breaks a rule and can't be approved: "
+                            + "; ".join(f"{e['field']}: {e['message']}" for e in variant["report"]["errors"]))
+    review = read_json(vdir / "review.json", None)
+    today = date.today().isoformat()
+    out = pdir / "drafts" / "approved" / f"{today}_{version}_{label}.txt"
+    atomic_write_text(out, (vdir / f"variant_{label}.txt").read_text(encoding="utf-8"))
+    append_csv_row(pdir / "log" / "listing_versions.csv", VERSIONS_HEADER, [
+        today, version, label, data["store"], variant["title"], len(variant["title"]), utf8_len(variant["backend"]),
+        len(variant["report"]["warnings"]), (review or {}).get("recommended", ""), data.get("model_main", ""),
+        approved_by, "", note,
+    ])
+    ledger.event("approved", f"{version} variant {label}", product)
+    return out
+
+
 def approve_interactive(pdir: Path, product: str, version: str, ledger: Ledger,
                         ask: Callable[[str], str] = input, say: Callable[[str], None] = print) -> bool:
     vdir = pdir / "drafts" / version
@@ -45,15 +75,7 @@ def approve_interactive(pdir: Path, product: str, version: str, ledger: Ledger,
         say("Not approved.")
         return False
     note = ask("Optional note for the log (Enter to skip): ").strip()
-    today = date.today().isoformat()
-    out = pdir / "drafts" / "approved" / f"{today}_{version}_{choice}.txt"
-    atomic_write_text(out, (vdir / f"variant_{choice}.txt").read_text(encoding="utf-8"))
-    append_csv_row(pdir / "log" / "listing_versions.csv", VERSIONS_HEADER, [
-        today, version, choice, data["store"], variant["title"], len(variant["title"]), utf8_len(variant["backend"]),
-        len(variant["report"]["warnings"]), (review or {}).get("recommended", ""), data.get("model_main", ""),
-        "seller (command line)", "", note,
-    ])
-    ledger.event("approved", f"{version} variant {choice}", product)
+    out = approve_variant(pdir, product, version, choice, ledger, note, approved_by="seller (command line)")
     say(f"\nApproved. Paste-ready file: {out}")
     say("This version of the agent does not write to Amazon. Paste it into Seller Central yourself, then run:")
     say(f"  amazon_agent published {product}")
@@ -71,6 +93,16 @@ def mark_published(pdir: Path, product: str, ledger: Ledger, on: str | None = No
     atomic_write_csv(path, VERSIONS_HEADER, [[r.get(h, "") for h in VERSIONS_HEADER] for r in rows])
     ledger.event("published", f"{rows[-1]['draft_version']} variant {rows[-1]['variant']} live on {on}", product)
     return f"{rows[-1]['draft_version']} {rows[-1]['variant']} marked as published on {on}"
+
+
+def add_metrics(pdir: Path, product: str, ledger: Ledger, values: dict) -> None:
+    rows = read_csv_dicts(pdir / "log" / "listing_versions.csv")
+    current = f"{rows[-1]['draft_version']}{rows[-1]['variant']}" if rows else ""
+    day = str(values.get("date") or date.today().isoformat())
+    date.fromisoformat(day)
+    row = [day, current] + [str(values.get(h, "") or "").strip() for h in METRICS_HEADER[2:]]
+    append_csv_row(pdir / "log" / "metrics.csv", METRICS_HEADER, row)
+    ledger.event("metrics", f"metrics recorded for {day}", product)
 
 
 def record_metrics(pdir: Path, product: str, ledger: Ledger,

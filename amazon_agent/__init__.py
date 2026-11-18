@@ -5,5 +5,5 @@ Brand Analytics) and, in later phases, the official SP-API. Never scrapes, never
 Central, never writes to Amazon without the seller's approval.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 AGENT_NAME = "amazon_agent"

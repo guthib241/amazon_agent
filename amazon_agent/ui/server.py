@@ -1,0 +1,789 @@
+"""Local control panel: a small web server on this PC only (127.0.0.1), opened in your browser.
+
+Security:
+- Listens on 127.0.0.1 only, so other computers can't reach it.
+- A new secret token every start; the browser gets it once from the start link, then as a cookie.
+- Host header check (stops DNS-rebinding tricks) and a custom header on every change (stops other
+  websites from sending requests).
+- The page loads nothing from the internet. The API key is kept in Windows Credential Manager and is
+  never sent back to the browser (only a masked version).
+- This process is network-guarded too: it can only reach api.anthropic.com. The work itself runs in a
+  separate sandboxed worker process.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+from datetime import date, datetime
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from .. import __version__, activity, ai_tasks, keystore, sandbox
+from ..config import ConfigError, HARD_CEILING_USD, Settings, load_settings, model_choices, save_ui_settings
+from ..fsutil import atomic_write_bytes, atomic_write_json, atomic_write_text, read_csv_dicts, read_json
+from ..keywords.importers import SUPPORTED, raw_files
+from ..ledger import BudgetExceeded, Ledger
+from ..listing.approve import ApprovalError, METRICS_HEADER, add_metrics, approve_variant, mark_published
+from ..llm import LLM, LLMError, LLMFatalError, LLMTemporaryError, LLMUnavailable
+from ..llm.schema import STR, obj
+from ..logs import get_logger
+from ..pipeline import STEP_NAMES, last_known_state, latest_version, list_products
+from ..product.card import FIELD_HELP, LIST_FIELDS, TEXT_FIELDS, facts_hash, load_card, missing_fields, normalise, \
+    save_card, slugify, writer_facts
+from ..product.intake import unique_slug
+from ..stores import LANGUAGE_NAMES, STORES, rules_for
+
+log = get_logger("ui")
+STATIC = Path(__file__).resolve().parent / "static"
+IS_WINDOWS = platform.system() == "Windows"
+MAX_UPLOAD = 50 * 1024 * 1024
+FILE_KINDS = {"poe": "Product Opportunity Explorer", "top_search_terms": "Top Search Terms", "other": "Your own lists"}
+STEP_LABELS = {"card": "Card", "seeds": "Seeds", "files": "Files", "import": "Read", "relevance": "Fit",
+               "score": "Score", "plan": "Groups", "write": "Write", "review": "Review", "approval": "Approve"}
+CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+                 ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str, **extra):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.extra = extra
+
+
+def _friendly_llm_error(exc: Exception) -> ApiError:
+    if isinstance(exc, LLMUnavailable):
+        return ApiError(400, "Add your Anthropic API key in Settings first.", code="no_key")
+    if isinstance(exc, BudgetExceeded):
+        return ApiError(400, str(exc), code="budget")
+    if isinstance(exc, LLMTemporaryError):
+        return ApiError(503, "Couldn't connect to the AI service. Check your internet connection and try again.",
+                        code="unreachable", detail=str(exc))
+    if isinstance(exc, LLMFatalError):
+        return ApiError(400, "The AI service refused the request. Check the API key and your account credit.",
+                        code="refused", detail=str(exc))
+    return ApiError(500, f"The AI model gave an unusable answer: {exc}", code="bad_answer")
+
+
+class AgentUI:
+    def __init__(self, root: Path | None = None, data_dir: Path | None = None, env_file: Path | None = None,
+                 transport=None):
+        self.root = Path(root) if root else None
+        self.data_dir = Path(data_dir) if data_dir else None
+        self.env_file = Path(env_file) if env_file else None
+        self.transport = transport                      # tests inject a fake AI model
+        s = self.settings()
+        s.ensure_dirs()
+        self.ledger = Ledger(s.ledger_path)
+        self.token = secrets.token_urlsafe(32)
+        self.worker: subprocess.Popen | None = None
+        self.port = 0
+        self._schedule_cache: tuple[float, dict] | None = None
+        self.httpd: ThreadingHTTPServer | None = None
+        self.started_at = datetime.now().astimezone().isoformat(timespec="seconds")
+
+    # ------------------------------------------------------------ helpers
+    def settings(self, **overrides) -> Settings:
+        """Read fresh every time: the key and settings can change while the UI is open."""
+        if self.data_dir:
+            overrides.setdefault("data_dir", self.data_dir)
+        return load_settings(root=self.root, env_file=self.env_file, **overrides)
+
+    def llm(self, settings: Settings | None = None) -> LLM:
+        s = settings or self.settings()
+        return LLM(s, self.ledger, transport=self.transport)
+
+    def _with_activity(self, product: str | None, fn):
+        act = activity.Activity(self.ledger, None)
+        act.context(product, None)
+        activity.use(act)
+        try:
+            return fn()
+        except (LLMError, BudgetExceeded) as exc:
+            raise _friendly_llm_error(exc) from exc
+        finally:
+            activity.use(None)
+
+    def product_dir(self, slug: str) -> Path:
+        s = self.settings()
+        if slug not in list_products(s):
+            raise ApiError(404, f"No product called {slug}.")
+        return s.products_dir / slug
+
+    # ------------------------------------------------------------ state
+    def worker_alive(self) -> bool:
+        return self.worker is not None and self.worker.poll() is None
+
+    def run_state(self) -> dict:
+        live = self.ledger.live_run()
+        starting = self.worker_alive() and live is None
+        out = {"live": bool(live) or starting, "starting": starting, "run": live, "product": None, "step": None,
+               "step_index": None, "inner": None, "product_index": None, "product_total": None}
+        if not live:
+            last = self.ledger.last_run()
+            out["last_run"] = last
+            return out
+        rows = [r for r in self.ledger.activity_tail(400) if r["run_id"] == live["id"]]
+        for r in reversed(rows):
+            if r["kind"] == "product_start" and out["product_index"] is None:
+                out["product_index"], out["product_total"] = r["done"], r["total"]
+                out["product"] = out["product"] or r["product"]
+            if r["kind"] == "step_start" and out["step"] is None:
+                out["step"], out["product"] = r["step"], r["product"]
+                out["step_index"] = STEP_NAMES.index(r["step"]) if r["step"] in STEP_NAMES else None
+                out["step_text"] = r["text"]
+            if out["inner"] is None and r["total"] and r["kind"] in ("info",) and out["step"] in (None, r["step"]):
+                out["inner"] = {"done": r["done"], "total": r["total"]}
+            if r["kind"] == "run_start" and out["product_total"] is None:
+                out["product_total"] = r["total"]
+        return out
+
+    def product_summary(self, s: Settings, slug: str) -> dict:
+        pdir = s.products_dir / slug
+        card = load_card(pdir)
+        rows = {r.step: r for r in self.ledger.steps_for(slug)}
+        steps = []
+        for name in STEP_NAMES:
+            r = rows.get(name)
+            steps.append({"name": name, "label": STEP_LABELS[name], "status": r.status if r else "not_started",
+                          "message": (r.message if r else "") or ""})
+        state, msg = last_known_state(self.ledger, slug)
+        current = next((st["name"] for st in steps if st["status"] != "done"), None)
+        return {
+            "slug": slug, "brand": card["brand"], "product_name": card["product_name"], "store": card["store"],
+            "language": card["language"], "language_name": LANGUAGE_NAMES.get(card["language"], card["language"]),
+            "steps": steps, "state": state, "message": msg,
+            "next": self.next_action(slug, current, state, s, msg),
+            "done_steps": sum(1 for st in steps if st["status"] == "done"),
+            "latest_version": latest_version(pdir),
+        }
+
+    def next_action(self, slug: str, step: str | None, state: str, s: Settings, msg: str = "") -> dict | None:
+        if step is None:
+            return None
+        if "API key" in (msg or ""):
+            return {"text": "Add your API key", "page": "settings"}
+        if state == "waiting_user":
+            if step == "card":
+                return {"text": "Finish the product card", "tab": "card"}
+            if step == "seeds":
+                return {"text": "Confirm seed search terms", "tab": "overview"}
+            if step in ("files", "import"):
+                return {"text": "Add keyword files", "tab": "files"}
+            if step == "approval":
+                return {"text": "Choose a draft to approve", "tab": "drafts"}
+            if step in ("write", "relevance", "plan", "review") and not s.api_key:
+                return {"text": "Add your API key", "page": "settings"}
+            return {"text": "Check the product", "tab": "overview"}
+        if state in ("failed",):
+            return {"text": "See what went wrong", "tab": "overview"}
+        if state in ("not started", "pending", "retry_later", "running"):
+            return {"text": "Run the agent", "action": "run"}
+        return None
+
+    def last_error(self) -> dict | None:
+        tail = self.ledger.activity_tail(300)
+        err = next((r for r in reversed(tail) if r["kind"] == "error"), None)
+        if not err:
+            return None
+        later_ok = any(r["id"] > err["id"] and (r["kind"] in ("ai_done", "step_done")
+                                                or (r["kind"] == "run_end" and r["text"] == "Run finished"))
+                       for r in tail)
+        return None if later_ok else err
+
+    def schedule_status(self) -> dict:
+        if not IS_WINDOWS:
+            return {"available": False, "installed": False, "text": "Scheduling is set up on Windows."}
+        if self._schedule_cache and time.monotonic() - self._schedule_cache[0] < 30:
+            return self._schedule_cache[1]
+        try:
+            r = subprocess.run(["schtasks", "/Query", "/TN", "amazon_agent", "/FO", "LIST"], capture_output=True,
+                               text=True, timeout=15, creationflags=0x08000000)
+            installed = r.returncode == 0
+            nxt = ""
+            for line in r.stdout.splitlines():
+                if line.lower().startswith("next run time"):
+                    nxt = line.split(":", 1)[1].strip()
+            out = {"available": True, "installed": installed,
+                   "text": (f"Next run: {nxt}" if nxt else "Installed") if installed else "Not set up"}
+        except (OSError, subprocess.SubprocessError) as exc:
+            out = {"available": True, "installed": False, "text": f"Couldn't check: {exc}"}
+        self._schedule_cache = (time.monotonic(), out)
+        return out
+
+    def state(self) -> dict:
+        s = self.settings()
+        products = []
+        for slug in list_products(s):
+            try:
+                products.append(self.product_summary(s, slug))
+            except Exception as exc:
+                products.append({"slug": slug, "error": str(exc)})
+        return {
+            "version": __version__,
+            "now": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "run": self.run_state(),
+            "paused": s.stop_file.exists(),
+            "products": products,
+            "budget": {
+                "total": round(self.ledger.committed_total(), 6), "limit": s.budget_total_usd,
+                "day": round(self.ledger.committed_day(), 6), "day_limit": s.budget_daily_usd,
+                "ceiling": HARD_CEILING_USD,
+                "by_model": [{"model": r["model"], "name": activity.model_name(r["model"]), "usd": r["usd"] or 0,
+                              "calls": r["calls"]} for r in self.ledger.spending_by_model()],
+            },
+            "key": {"set": bool(s.api_key), "masked": keystore.mask(s.api_key), "source": s.api_key_source,
+                    "secure_store": keystore.available(), "store_name": keystore.store_name()},
+            "settings": {"model_fast": s.model_fast, "model_main": s.model_main, "model_strong": s.model_strong,
+                         "budget_total_usd": s.budget_total_usd, "budget_daily_usd": s.budget_daily_usd,
+                         "share_keyword_text": s.share_keyword_text, "strong_review": s.strong_review,
+                         "choices": model_choices()},
+            "last_error": self.last_error(),
+            "schedule": self.schedule_status(),
+            "sandbox": {
+                "worker": {"network": sorted(sandbox.AI_HOSTS), "files": str(s.data_dir), "programs": False},
+                "ui": sandbox.status(),
+            },
+            "platform": platform.system(),
+            "data_dir": str(s.data_dir),
+        }
+
+    # ------------------------------------------------------------ product detail
+    def product_detail(self, slug: str) -> dict:
+        s = self.settings()
+        pdir = self.product_dir(slug)
+        card = load_card(pdir)
+        summary = self.product_summary(s, slug)
+        sugg = read_json(pdir / "processed" / "seed_suggestions.json", {}) or {}
+        files = []
+        raw = pdir / "raw"
+        for f in raw_files(raw):
+            rel = f.relative_to(raw).as_posix()
+            files.append({"path": rel, "kind": rel.split("/")[0] if "/" in rel else "other", "name": f.name,
+                          "size": f.stat().st_size,
+                          "modified": datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="minutes")})
+        scored = read_json(pdir / "processed" / "keywords_scored.json", []) or []
+        keywords = [{"term": k["term"], "score": k["score"], "label": k["label"], "volume": k.get("volume"),
+                     "sfr": k.get("sfr"), "eligible": k["eligible"], "why": k["excluded_because"],
+                     "sources": k.get("sources", [])} for k in scored[:150]]
+        version = latest_version(pdir)
+        drafts = None
+        if version:
+            data = read_json(pdir / "drafts" / version / "variants.json", {}) or {}
+            review = read_json(pdir / "drafts" / version / "review.json", None)
+            drafts = {"version": version, "created_at": data.get("created_at"), "review": review,
+                      "variants": [{k: v.get(k) for k in ("label", "title", "item_highlights", "bullets",
+                                                          "description", "backend", "report", "status", "notes")}
+                                   | {"repairs": len(v.get("repairs", []))} for v in data.get("variants", [])]}
+        store = rules_for(card["store"], s.store_overrides_path)
+        return {
+            "summary": summary,
+            "card": card,
+            "missing": missing_fields(card),
+            "field_help": FIELD_HELP,
+            "text_fields": TEXT_FIELDS,
+            "list_fields": LIST_FIELDS,
+            "seed_suggestions": sugg.get("seeds", []) if sugg.get("facts_hash") == facts_hash(card) else [],
+            "checklist": (pdir / "DOWNLOAD_CHECKLIST.txt").read_text(encoding="utf-8")
+            if (pdir / "DOWNLOAD_CHECKLIST.txt").exists() else "",
+            "files": files,
+            "file_kinds": FILE_KINDS,
+            "keywords": keywords,
+            "keywords_total": len(scored),
+            "plan": read_json(pdir / "processed" / "keyword_plan.json", None),
+            "drafts": drafts,
+            "limits": {"title": store.title_max_chars, "backend": store.backend_max_bytes,
+                       "highlights": store.item_highlights_max_chars, "bullets": store.bullets_max},
+            "versions": read_csv_dicts(pdir / "log" / "listing_versions.csv"),
+            "metrics": read_csv_dicts(pdir / "log" / "metrics.csv"),
+            "metrics_fields": METRICS_HEADER[2:],
+            "folder": str(pdir),
+        }
+
+    # ------------------------------------------------------------ actions
+    def start_run(self, product: str | None = None) -> dict:
+        s = self.settings()
+        if s.stop_file.exists():
+            raise ApiError(409, "The agent is paused. Press Resume first.")
+        if self.worker_alive() or self.ledger.live_run():
+            raise ApiError(409, "A run is already going.")
+        if product:
+            self.product_dir(product)
+        if not list_products(s):
+            raise ApiError(400, "Add a product first.")
+        cmd = [sys.executable, "-m", "amazon_agent", "run", "--unattended"] + ([product] if product else [])
+        kwargs: dict = {"cwd": str(s.root), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                        "stderr": subprocess.DEVNULL}
+        if IS_WINDOWS:
+            kwargs["creationflags"] = 0x08000000 | 0x00000200  # no window, own process group
+        env = dict(os.environ)
+        env["AMAZON_AGENT_DATA_DIR"] = str(s.data_dir)
+        env["AMAZON_AGENT_RUN_MODE"] = "ui"
+        kwargs["env"] = env
+        self.worker = subprocess.Popen(cmd, **kwargs)
+        self.ledger.event("ui_run", f"run started from the UI ({product or 'all products'})")
+        return {"ok": True, "pid": self.worker.pid}
+
+    def pause(self) -> dict:
+        s = self.settings()
+        atomic_write_text(s.stop_file, "Paused from the UI. Press Resume (or delete this file) to continue.\n")
+        self.ledger.event("paused", "paused from the UI")
+        activity.Activity(self.ledger, None).wait("Pause requested. The agent stops at the next safe point.")
+        return {"ok": True}
+
+    def resume(self) -> dict:
+        s = self.settings()
+        if s.stop_file.exists():
+            s.stop_file.unlink()
+        self.ledger.event("resumed", "resumed from the UI")
+        activity.Activity(self.ledger, None).info("Resumed. Press Run to continue.")
+        return {"ok": True}
+
+    def ping(self, key: str | None = None) -> dict:
+        s = self.settings(api_key=key) if key is not None else self.settings()
+        if not s.api_key:
+            raise ApiError(400, "No API key saved yet.", code="no_key")
+        llm = self.llm(s)
+
+        def go():
+            llm.json(tier="fast", purpose="doctor_ping", system="Reply with the word ok.",
+                     user=f"Connection test {time.time():.0f}. Say ok.", schema=obj({"answer": STR}),
+                     max_tokens=300, effort="low")
+
+        self._with_activity(None, go)
+        return {"ok": True, "model": s.model_fast}
+
+    def save_key(self, key: str, test: bool = True) -> dict:
+        key = (key or "").strip()
+        if not keystore.looks_valid(key):
+            raise ApiError(400, "That doesn't look like an Anthropic API key. It starts with sk-ant- and has no spaces.")
+        if not keystore.available():
+            raise ApiError(400, "This computer has no secure key store. Put the key in the .env file instead "
+                                "(LLM_API_KEY=...).")
+        if test:
+            self.ping(key)
+        keystore.set_key(key)
+        self.ledger.event("key_saved", "API key saved in the secure store")
+        return {"ok": True, "masked": keystore.mask(key), "store": keystore.store_name()}
+
+    def delete_key(self) -> dict:
+        keystore.delete_key()
+        self.ledger.event("key_removed", "API key removed from the secure store")
+        return {"ok": True}
+
+    def extract(self, body: dict) -> dict:
+        notes = (body.get("notes") or "").strip()
+        lang = (body.get("language") or "").strip()
+        if len(notes) < 10:
+            raise ApiError(400, "Write a few lines about the product first.")
+        if lang not in LANGUAGE_NAMES:
+            raise ApiError(400, "Choose the store and language first.")
+        llm = self.llm()
+        if not llm.available:
+            raise ApiError(400, "Add your Anthropic API key in Settings, or fill in the fields by hand.", code="no_key")
+        data = self._with_activity("new product", lambda: ai_tasks.extract_card(llm, notes[:20000], lang, "new-product"))
+        return {"fields": data}
+
+    def create_product(self, body: dict) -> dict:
+        card = normalise(body.get("card") or {})
+        missing = missing_fields(card)
+        if missing:
+            raise ApiError(400, "Still needed: " + "; ".join(missing), missing=missing)
+        s = self.settings()
+        base = slugify(card["product_name"])
+        slug = base if not (s.products_dir / base / "product_card.yaml").exists() else unique_slug(s.products_dir, base)
+        save_card(s.products_dir / slug, card)
+        self.ledger.event("product_added", "product card saved from the UI", slug)
+        activity.Activity(self.ledger, None).emit("info", f"Added product {slug}", product=slug)
+        return {"ok": True, "slug": slug}
+
+    def save_card(self, slug: str, body: dict) -> dict:
+        pdir = self.product_dir(slug)
+        old = load_card(pdir)
+        card = normalise({**old, **(body.get("card") or {})})
+        save_card(pdir, card)
+        self.ledger.event("card_saved", "product card updated from the UI", slug)
+        return {"ok": True, "missing": missing_fields(card)}
+
+    def save_seeds(self, slug: str, body: dict) -> dict:
+        pdir = self.product_dir(slug)
+        seeds = [str(x).strip() for x in body.get("seeds") or [] if str(x).strip()]
+        if not seeds:
+            raise ApiError(400, "Keep at least one seed search term.")
+        card = load_card(pdir)
+        card["seed_words"] = list(dict.fromkeys(seeds))
+        save_card(pdir, card)
+        self.ledger.event("seeds_confirmed", f"{len(seeds)} seed terms (UI)", slug)
+        return {"ok": True}
+
+    def suggest_seeds(self, slug: str) -> dict:
+        s = self.settings()
+        pdir = self.product_dir(slug)
+        card = load_card(pdir)
+        llm = self.llm(s)
+        if not llm.available:
+            raise ApiError(400, "Add your Anthropic API key in Settings, or type seed terms yourself.", code="no_key")
+        store = rules_for(card["store"], s.store_overrides_path)
+        seeds = self._with_activity(slug, lambda: ai_tasks.propose_seeds(llm, writer_facts(card), store,
+                                                                          card["language"], slug))
+        atomic_write_json(pdir / "processed" / "seed_suggestions.json", {"facts_hash": facts_hash(card), "seeds": seeds})
+        return {"seeds": seeds}
+
+    def upload(self, slug: str, kind: str, name: str, data: bytes) -> dict:
+        pdir = self.product_dir(slug)
+        if kind not in FILE_KINDS:
+            raise ApiError(400, "Unknown file type.")
+        name = Path(name or "").name
+        name = re.sub(r"[^\w.\- ()]+", "_", name).strip(" .")
+        if not name or Path(name).suffix.lower() not in SUPPORTED:
+            raise ApiError(400, "Use a .csv, .tsv, .txt or .xlsx file.")
+        if len(data) > MAX_UPLOAD:
+            raise ApiError(400, "That file is bigger than 50 MB.")
+        target = pdir / "raw" / kind / name
+        atomic_write_bytes(target, data)
+        self.ledger.event("file_added", f"{kind}/{name} ({len(data)} bytes)", slug)
+        activity.Activity(self.ledger, None).emit("info", f"Added keyword file {name}", product=slug)
+        return {"ok": True, "path": f"{kind}/{name}"}
+
+    def delete_file(self, slug: str, rel: str) -> dict:
+        pdir = self.product_dir(slug)
+        raw = (pdir / "raw").resolve()
+        target = (raw / rel).resolve()
+        if raw not in target.parents or not target.is_file():
+            raise ApiError(400, "File not found.")
+        target.unlink()
+        self.ledger.event("file_removed", rel, slug)
+        return {"ok": True}
+
+    def approve(self, slug: str, body: dict) -> dict:
+        pdir = self.product_dir(slug)
+        try:
+            out = approve_variant(pdir, slug, str(body.get("version")), str(body.get("label")), self.ledger,
+                                  str(body.get("note") or ""), approved_by="seller (UI)")
+        except ApprovalError as exc:
+            raise ApiError(400, str(exc)) from exc
+        activity.Activity(self.ledger, None).emit("step_done", f"You approved draft {body.get('label')}",
+                                                  product=slug, step="approval")
+        return {"ok": True, "file": str(out), "text": out.read_text(encoding="utf-8")}
+
+    def published(self, slug: str, body: dict) -> dict:
+        pdir = self.product_dir(slug)
+        try:
+            return {"ok": True, "message": mark_published(pdir, slug, self.ledger, body.get("date") or None)}
+        except ValueError as exc:
+            raise ApiError(400, str(exc) or "Use a date like 2026-11-20.") from exc
+
+    def metrics(self, slug: str, body: dict) -> dict:
+        pdir = self.product_dir(slug)
+        try:
+            add_metrics(pdir, slug, self.ledger, body)
+        except ValueError as exc:
+            raise ApiError(400, "Use a date like 2026-11-20.") from exc
+        return {"ok": True}
+
+    def retry(self, slug: str, body: dict) -> dict:
+        self.product_dir(slug)
+        step = body.get("step")
+        if step and step not in STEP_NAMES:
+            raise ApiError(400, "Unknown step.")
+        self.ledger.reset_steps(slug, step)
+        return {"ok": True}
+
+    def save_settings(self, body: dict) -> dict:
+        s = self.settings()
+        try:
+            save_ui_settings(s.data_dir, body)
+        except ConfigError as exc:
+            raise ApiError(400, str(exc)) from exc
+        self.ledger.event("settings", "settings changed in the UI: " + ", ".join(sorted(body)))
+        return {"ok": True}
+
+    def schedule(self, install: bool, time_str: str = "02:30") -> dict:
+        if not IS_WINDOWS:
+            raise ApiError(400, "Scheduling is set up on Windows.")
+        s = self.settings()
+        script = s.root / "scripts" / ("install_windows_task.ps1" if install else "uninstall_windows_task.ps1")
+        cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+        if install:
+            if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", time_str or ""):
+                raise ApiError(400, "Use a time like 02:30.")
+            cmd += ["-Time", time_str]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, creationflags=0x08000000)
+        self._schedule_cache = None
+        if r.returncode != 0:
+            raise ApiError(500, "Windows didn't accept the schedule.", detail=(r.stderr or r.stdout)[-1000:])
+        return {"ok": True, "output": r.stdout[-1000:]}
+
+    def stores(self) -> list[dict]:
+        return [{"code": st.code, "domain": st.domain, "name": st.name,
+                 "languages": [{"code": c, "name": LANGUAGE_NAMES.get(c, c)} for c in st.languages],
+                 "title_limit": st.title_max_chars} for st in STORES.values()]
+
+    # ------------------------------------------------------------ server
+    def make_server(self, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
+        handler = _make_handler(self)
+        try:
+            httpd = ThreadingHTTPServer((host, port), handler)
+        except OSError:
+            httpd = ThreadingHTTPServer((host, 0), handler)
+        httpd.daemon_threads = True
+        self.httpd = httpd
+        self.port = httpd.server_address[1]
+        return httpd
+
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/?t={self.token}"
+
+
+def _make_handler(app: AgentUI):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "amazon_agent"
+        sys_version = ""
+
+        def log_message(self, fmt, *args):  # quiet console; errors go to the log file
+            log.debug("ui %s", fmt % args)
+
+        # ---------------- security
+        def _host_ok(self) -> bool:
+            host = (self.headers.get("Host") or "").lower()
+            return host in (f"127.0.0.1:{app.port}", f"localhost:{app.port}")
+
+        def _authed(self) -> bool:
+            try:
+                c = cookies.SimpleCookie(self.headers.get("Cookie") or "")
+            except cookies.CookieError:
+                return False
+            morsel = c.get("agent_token")
+            return bool(morsel) and secrets.compare_digest(morsel.value, app.token)
+
+        def _headers(self, status: int, ctype: str, extra: dict | None = None, length: int | None = None):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                             "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+                             "form-action 'self'")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            if length is not None:
+                self.send_header("Content-Length", str(length))
+            self.end_headers()
+
+        def _json(self, status: int, obj) -> None:
+            body = json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8")
+            self._headers(status, "application/json; charset=utf-8", length=len(body))
+            self.wfile.write(body)
+
+        def _text(self, status: int, text: str, ctype="text/plain; charset=utf-8") -> None:
+            body = text.encode("utf-8")
+            self._headers(status, ctype, length=len(body))
+            self.wfile.write(body)
+
+        def _read_body(self) -> bytes:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > MAX_UPLOAD + 1024:
+                raise ApiError(413, "That file is bigger than 50 MB.")
+            return self.rfile.read(n) if n else b""
+
+        def _json_body(self) -> dict:
+            raw = self._read_body()
+            if not raw:
+                return {}
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except ValueError as exc:
+                raise ApiError(400, "Bad request.") from exc
+            if not isinstance(data, dict):
+                raise ApiError(400, "Bad request.")
+            return data
+
+        # ---------------- GET
+        def do_GET(self):
+            if not self._host_ok():
+                return self._text(403, "Open the agent from the link in its window.")
+            url = urlparse(self.path)
+            q = parse_qs(url.query)
+            if url.path == "/" and q.get("t"):
+                if secrets.compare_digest(q["t"][0], app.token):
+                    self._headers(303, "text/plain", {
+                        "Location": "/",
+                        "Set-Cookie": f"agent_token={app.token}; HttpOnly; SameSite=Strict; Path=/"})
+                    return
+                return self._text(403, "This link is from an older start. Use the link in the agent window.")
+            if not self._authed():
+                return self._text(401, LOCKED_PAGE, "text/html; charset=utf-8")
+            try:
+                if url.path in ("/", "/index.html"):
+                    return self._static("index.html")
+                if url.path.startswith("/static/"):
+                    return self._static(url.path[len("/static/"):])
+                if url.path == "/api/state":
+                    return self._json(200, app.state())
+                if url.path == "/api/activity":
+                    after = int((q.get("after") or ["0"])[0])
+                    rows = app.ledger.activity_after(after) if after else app.ledger.activity_tail(300)
+                    return self._json(200, rows)
+                if url.path == "/api/stream":
+                    return self._stream(int((q.get("after") or ["0"])[0]))
+                if url.path == "/api/stores":
+                    return self._json(200, app.stores())
+                m = re.fullmatch(r"/api/products/([\w\-]+)", url.path)
+                if m:
+                    return self._json(200, app.product_detail(m.group(1)))
+                return self._json(404, {"error": "Not found."})
+            except ApiError as exc:
+                return self._json(exc.status, {"error": exc.message, **exc.extra})
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception as exc:
+                log.exception("UI GET %s failed", url.path)
+                return self._json(500, {"error": f"Something went wrong: {exc}"})
+
+        def _static(self, name: str):
+            path = (STATIC / name).resolve()
+            if STATIC.resolve() not in path.parents or not path.is_file():
+                return self._json(404, {"error": "Not found."})
+            body = path.read_bytes()
+            self._headers(200, CONTENT_TYPES.get(path.suffix, "application/octet-stream"), length=len(body))
+            self.wfile.write(body)
+
+        def _stream(self, after: int):
+            self._headers(200, "text/event-stream; charset=utf-8", {"Connection": "keep-alive"})
+            last_id = after
+            if not after:
+                tail = app.ledger.activity_tail(250)
+                for r in tail:
+                    self._event("activity", r)
+                last_id = tail[-1]["id"] if tail else 0
+            self._event("state", app.state())
+            self.wfile.flush()
+            last_state = time.monotonic()
+            last_ping = time.monotonic()
+            while True:
+                rows = app.ledger.activity_after(last_id)
+                for r in rows:
+                    self._event("activity", r)
+                    last_id = r["id"]
+                now = time.monotonic()
+                if rows or now - last_state > 2.0:
+                    self._event("state", app.state())
+                    last_state = now
+                if now - last_ping > 15:
+                    self.wfile.write(b": ping\n\n")
+                    last_ping = now
+                self.wfile.flush()
+                time.sleep(0.5)
+
+        def _event(self, name: str, data) -> None:
+            payload = json.dumps(data, ensure_ascii=False, default=str)
+            self.wfile.write(f"event: {name}\ndata: {payload}\n\n".encode("utf-8"))
+
+        # ---------------- POST
+        def do_POST(self):
+            if not self._host_ok():
+                return self._text(403, "Forbidden.")
+            if not self._authed() or self.headers.get("X-Agent") != "1":
+                return self._json(401, {"error": "Open the agent from the link in its window."})
+            url = urlparse(self.path)
+            q = parse_qs(url.query)
+            p = url.path
+            try:
+                if p == "/api/run":
+                    return self._json(200, app.start_run(self._json_body().get("product") or None))
+                if p == "/api/pause":
+                    return self._json(200, app.pause())
+                if p == "/api/resume":
+                    return self._json(200, app.resume())
+                if p == "/api/key":
+                    b = self._json_body()
+                    return self._json(200, app.save_key(b.get("key", ""), bool(b.get("test", True))))
+                if p == "/api/key/test":
+                    return self._json(200, app.ping())
+                if p == "/api/key/delete":
+                    return self._json(200, app.delete_key())
+                if p == "/api/settings":
+                    return self._json(200, app.save_settings(self._json_body()))
+                if p == "/api/schedule":
+                    b = self._json_body()
+                    return self._json(200, app.schedule(bool(b.get("install", True)), b.get("time", "02:30")))
+                if p == "/api/products/extract":
+                    return self._json(200, app.extract(self._json_body()))
+                if p == "/api/products":
+                    return self._json(200, app.create_product(self._json_body()))
+                m = re.fullmatch(r"/api/products/([\w\-]+)/(\w+)(?:/(\w+))?", p)
+                if m:
+                    slug, action, sub = m.groups()
+                    if action == "files" and sub is None:
+                        kind = (q.get("kind") or [""])[0]
+                        name = (q.get("name") or [""])[0]
+                        return self._json(200, app.upload(slug, kind, name, self._read_body()))
+                    body = self._json_body()
+                    routes = {
+                        ("card", None): lambda: app.save_card(slug, body),
+                        ("seeds", None): lambda: app.save_seeds(slug, body),
+                        ("seeds", "suggest"): lambda: app.suggest_seeds(slug),
+                        ("files", "delete"): lambda: app.delete_file(slug, str(body.get("path", ""))),
+                        ("approve", None): lambda: app.approve(slug, body),
+                        ("published", None): lambda: app.published(slug, body),
+                        ("metrics", None): lambda: app.metrics(slug, body),
+                        ("retry", None): lambda: app.retry(slug, body),
+                        ("run", None): lambda: app.start_run(slug),
+                    }
+                    fn = routes.get((action, sub))
+                    if fn:
+                        return self._json(200, fn())
+                return self._json(404, {"error": "Not found."})
+            except ApiError as exc:
+                return self._json(exc.status, {"error": exc.message, **exc.extra})
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception as exc:
+                log.exception("UI POST %s failed", p)
+                return self._json(500, {"error": f"Something went wrong: {exc}"})
+
+    return Handler
+
+
+LOCKED_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>amazon_agent</title>
+<style>body{background:#141413;color:#f3f1ea;font:15px/1.6 'Segoe UI',system-ui,sans-serif;display:grid;
+place-items:center;height:100vh;margin:0}main{max-width:30rem;padding:2rem}h1{font:400 1.6rem 'Palatino Linotype',
+Palatino,Georgia,serif}</style></head><body><main><h1>Open the agent from its window</h1>
+<p>For safety, this page only opens with the link shown in the amazon_agent window on this PC.
+Double-click <b>Start amazon_agent.bat</b> to get a fresh link.</p></main></body></html>"""
+
+
+def serve(root: Path | None = None, port: int = 8765, open_browser: bool = True) -> None:
+    import webbrowser
+
+    app = AgentUI(root=root)
+    httpd = app.make_server(port=port)
+    s = app.settings()
+    sandbox.install(data_dir=s.data_dir, network=True, files=True, programs=False)
+    url = app.url()
+    print("amazon_agent is running on this PC only.")
+    print(f"Open: {url}")
+    print("Keep this window open while you use the agent. Closing it stops the screen; a run already going continues.")
+    if open_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        httpd.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+        app.ledger.close()

@@ -30,9 +30,16 @@ This project builds `amazon_agent`, a keyword research and listing optimisation 
 - Never spend more than $100 on the AI model: `HARD_CEILING_USD` in `config.py`; every call reserves its worst-case cost in the ledger before it is sent. Do not weaken this.
 - Send only keyword text to the AI model, never volumes, ranks or shares (concern C15).
 
+## Control panel and sandbox rules
+
+- The UI (`amazon_agent/ui/`) listens on 127.0.0.1 only, needs the per-start token cookie, checks the Host header, and requires `X-Agent: 1` on every POST. Never load scripts, fonts or images from the internet in the page.
+- The API key lives in the OS key store (`keystore.py`, Windows Credential Manager). Never write it to files, logs, the ledger or API responses (only the masked form).
+- The activity feed is written by code (`activity.py`), never by an AI model, so it costs nothing.
+- `run` installs `sandbox.py` (network only to `sandbox.AI_HOSTS`, writes only in the data folder, no programs). Adding a host (for example SP-API in phase 3) must be a deliberate edit to `AI_HOSTS`, with a test.
+
 ## Code map
 
-`amazon_agent/cli.py` commands, `pipeline.py` steps + resume, `ledger.py` SQLite state and spending, `llm/` client and prices, `ai_tasks.py` prompts and schemas, `stores.py` per-store limits, `product/` card + intake, `keywords/` importers and brain, `listing/` rules, writer, export, approval. Tests use `tests/fakes.py` (no network). Run `python -m pytest`.
+`amazon_agent/cli.py` commands, `ui/server.py` + `ui/static/` control panel, `activity.py` live feed, `sandbox.py`, `keystore.py`, `pipeline.py` steps + resume, `ledger.py` SQLite state and spending, `llm/` client and prices, `ai_tasks.py` prompts and schemas, `stores.py` per-store limits, `product/` card + intake, `keywords/` importers and brain, `listing/` rules, writer, export, approval. Tests use `tests/fakes.py` (no network). Run `python -m pytest`.
 
 ## Tech defaults
 

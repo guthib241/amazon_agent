@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import platform
 import subprocess
 import sys
@@ -89,12 +90,17 @@ def cmd_seeds(args):
 
 def cmd_run(args):
     settings, ledger, llm = _setup(args)
+    if not args.no_sandbox:
+        from . import sandbox
+
+        sandbox.install(data_dir=settings.data_dir)
     products = None
     if args.product:
         products = [_product_arg(settings, args.product)]
     say = (lambda m: None) if args.unattended else print
     try:
-        results = run_all(settings, ledger, llm, products, mode="scheduled" if args.unattended else "manual", say=say)
+        mode = os.environ.get("AMAZON_AGENT_RUN_MODE") or ("scheduled" if args.unattended else "manual")
+        results = run_all(settings, ledger, llm, products, mode=mode, say=say)
     except AlreadyRunning as exc:
         if not args.unattended:
             print(exc)
@@ -104,6 +110,12 @@ def cmd_run(args):
             print("No products yet. Add one with: python -m amazon_agent new")
         print(f"\nStatus file: {settings.reports_dir / 'STATUS.md'}")
     return 0
+
+
+def cmd_ui(args):
+    from .ui.server import serve
+
+    serve(port=args.port, open_browser=not args.no_browser)
 
 
 def cmd_status(args):
@@ -223,7 +235,8 @@ def cmd_doctor(args):
     settings.ensure_dirs()
     env = settings.root / ".env"
     print(f"  [{'OK' if env.exists() else '!'}] .env file {'found' if env.exists() else 'missing (copy .env.example to .env)'}")
-    print(f"  [{'OK' if settings.api_key else '!'}] AI key {'set' if settings.api_key else 'not set (LLM_API_KEY)'}")
+    print(f"  [{'OK' if settings.api_key else '!'}] AI key "
+          f"{'set (' + settings.api_key_source + ')' if settings.api_key else 'not set: add it in the UI Settings, or LLM_API_KEY in .env'}")
     for tier, m in (("fast", settings.model_fast), ("main", settings.model_main), ("strong", settings.model_strong)):
         if not m:
             print(f"  [OK] {tier} model: off")
@@ -272,7 +285,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("product", nargs="?")
     s.add_argument("--all", action="store_true", help="all products (default when no product is given)")
     s.add_argument("--unattended", action="store_true", help="scheduled mode: never asks questions")
+    s.add_argument("--no-sandbox", action="store_true", help="turn the sandbox off (for troubleshooting only)")
     s.set_defaults(func=cmd_run)
+
+    s = sub.add_parser("ui", help="open the control panel in your browser (this PC only)")
+    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--no-browser", action="store_true", help="don't open the browser by itself")
+    s.set_defaults(func=cmd_ui)
 
     s = sub.add_parser("status", help="show progress per product and AI spending")
     s.add_argument("product", nargs="?")

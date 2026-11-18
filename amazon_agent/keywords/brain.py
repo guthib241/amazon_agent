@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 from typing import Callable
 
-from .. import ai_tasks
+from .. import activity, ai_tasks
 from ..fsutil import atomic_write_json, read_json
 from ..llm import LLM
 from ..product.card import facts_hash, normalise, number_facts_text, writer_facts
@@ -70,10 +70,21 @@ def run_relevance(*, llm: LLM | None, card: dict, keywords: list[dict], store_pa
     todo = [k for k in keywords if k["norm"] not in results]
     facts = writer_facts(card)
     lang = normalise(card)["language"]
+    act = activity.current()
+    if not todo:
+        act.info(f"All {len(keywords)} keywords were checked before (no cost)")
+    elif len(todo) < len(keywords):
+        act.info(f"{len(keywords) - len(todo)} keywords were checked before; checking {len(todo)} new ones")
+    if not use_ai and todo:
+        act.info("Using word-matching rules (keyword sharing with the AI model is off or no API key)")
+    n_batches = (len(todo) + BATCH - 1) // BATCH
     for start in range(0, len(todo), BATCH):
         if should_stop():
             raise Stopped("paused during relevance")
         batch = todo[start:start + BATCH]
+        if use_ai:
+            act.info(f"Batch {start // BATCH + 1} of {n_batches}: {len(batch)} keywords",
+                     done=start // BATCH, total=n_batches)
         if use_ai:
             items = [{"id": i, "term": k["term"]} for i, k in enumerate(batch)]
             answer = ai_tasks.judge_relevance(llm, facts, items, lang, product)
@@ -87,6 +98,9 @@ def run_relevance(*, llm: LLM | None, card: dict, keywords: list[dict], store_pa
             for k in batch:
                 results[k["norm"]] = {"label": _rule_label(k["term"], card), "brand": "", "by": "rules"}
         atomic_write_json(store_path, saved)
+        if use_ai:
+            got = sum(1 for k in batch if k["norm"] in results)
+            act.info(f"Got answers for {got} keywords", done=start // BATCH + 1, total=n_batches)
     atomic_write_json(store_path, saved)
     return results
 

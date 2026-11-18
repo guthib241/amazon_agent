@@ -148,7 +148,7 @@ def test_without_ai_key_keyword_steps_still_run(settings, ledger):
     pdir = make_product(settings)
     llm = LLM(settings, ledger)  # no key, no transport
     state, msg = run_all(settings, ledger, llm)["steel-bottle-750"]
-    assert state == "waiting_user" and "LLM_API_KEY" in msg
+    assert state == "waiting_user" and "API key" in msg
     assert read_json(pdir / "processed" / "relevance.json")["mode"] == "rules"
     assert (pdir / "processed" / "keyword_plan.json").exists()
 

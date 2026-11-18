@@ -17,11 +17,42 @@ ENV_VARS = ["LLM_API_KEY", "ANTHROPIC_API_KEY", "LLM_MODEL", "LLM_MODEL_FAST", "
 SAMPLES = Path(__file__).resolve().parent / "samples"
 
 
+class MemoryKeyring:
+    """Stand-in for Windows Credential Manager, so tests never see a real key on this PC."""
+
+    priority = 1
+
+    def __init__(self):
+        self.data = {}
+
+    def get_password(self, service, user):
+        return self.data.get((service, user))
+
+    def set_password(self, service, user, password):
+        self.data[(service, user)] = password
+
+    def delete_password(self, service, user):
+        self.data.pop((service, user), None)
+
+
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
     for v in ENV_VARS:
         monkeypatch.delenv(v, raising=False)
-    yield
+    import keyring
+    from keyring.backend import KeyringBackend
+
+    class _Mem(MemoryKeyring, KeyringBackend):
+        priority = 1
+
+        def __init__(self):
+            MemoryKeyring.__init__(self)
+
+    mem = _Mem()
+    old = keyring.get_keyring()
+    keyring.set_keyring(mem)
+    yield mem
+    keyring.set_keyring(old)
 
 
 @pytest.fixture

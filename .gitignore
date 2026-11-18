@@ -23,6 +23,7 @@ __pycache__/
 venv/
 *.egg-info/
 .pytest_cache/
+.sandbox_test_outside/
 
 # os
 .DS_Store

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "amazon_agent"
-version = "0.1.0"
+version = "0.2.0"
 description = "Keyword research and brand-first Amazon listing drafts for the seller's own products. Runs on the seller's PC."
 requires-python = ">=3.11"
 dependencies = [
@@ -12,6 +12,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "PyYAML>=6.0",
     "openpyxl>=3.1",
+    "keyring>=25",
 ]
 
 [project.optional-dependencies]
@@ -22,6 +23,9 @@ amazon-agent = "amazon_agent.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["amazon_agent*"]
+
+[tool.setuptools.package-data]
+amazon_agent = ["ui/static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

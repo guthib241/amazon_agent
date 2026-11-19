@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from . import __version__, ai_tasks
+from .app_launcher import IDLE_TIMEOUT_S, SESSION_WAIT_S
 from .config import ConfigError, HARD_CEILING_USD, load_settings, log_saved_settings_problems, saved_settings_problems
 from .crossproduct import overlap_report
 from .fsutil import AlreadyRunning, SingleInstanceLock, atomic_write_json, atomic_write_text, read_json
@@ -172,7 +173,26 @@ def cmd_bench(args):
 def cmd_ui(args):
     from .ui.server import serve
 
-    serve(port=args.port, open_browser=not args.no_browser)
+    serve(port=args.port, open_browser=not args.no_browser, quit_when_idle=args.quit_when_idle,
+          idle_timeout_s=args.idle_seconds)
+
+
+def cmd_app(args):
+    # The launcher starts other programs (the background control panel, the window), so it is never sandboxed.
+    from . import app_launcher
+
+    return app_launcher.run(no_window=args.no_window, stop=args.stop, wait_s=args.wait_seconds,
+                            idle_s=args.idle_seconds)
+
+
+def _seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("give a number of seconds") from None
+    if not 0 < value <= 86400:
+        raise argparse.ArgumentTypeError("give a number of seconds between 0 and 86400")
+    return value
 
 
 def cmd_status(args):
@@ -364,7 +384,21 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("ui", help="open the control panel in your browser (this PC only)")
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--no-browser", action="store_true", help="don't open the browser by itself")
+    s.add_argument("--quit-when-idle", action="store_true",
+                   help="close by itself 3 minutes after the last control panel window is closed "
+                        "(never while a run is going); used by 'app'")
+    s.add_argument("--idle-seconds", type=_seconds, default=IDLE_TIMEOUT_S, help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_ui)
+
+    s = sub.add_parser("app", help="open the control panel in its own window (starts it in the background)")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--no-window", action="store_true",
+                   help="start the control panel if needed and print its link, but open nothing")
+    g.add_argument("--stop", action="store_true",
+                   help="close the control panel running in the background (not while a run is going)")
+    s.add_argument("--wait-seconds", type=_seconds, default=SESSION_WAIT_S, help=argparse.SUPPRESS)
+    s.add_argument("--idle-seconds", type=_seconds, default=None, help=argparse.SUPPRESS)
+    s.set_defaults(func=cmd_app)
 
     s = sub.add_parser("status", help="show progress per product and AI spending")
     s.add_argument("product", nargs="?")

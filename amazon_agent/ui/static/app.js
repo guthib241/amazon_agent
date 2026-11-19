@@ -333,7 +333,7 @@
     try { data = await r.json(); } catch { /* not json */ }
     if (!r.ok) {
       const e = new Error((data && data.error) ||
-        (r.status === 401 ? "This page is from an older start of the agent. Open it again from the link in the agent window." : `Request failed (${r.status})`));
+        (r.status === 401 ? "This page is from an older start of amazon_agent. Open amazon_agent again from its shortcut (or Start amazon_agent.bat) to get a fresh link." : `Request failed (${r.status})`));
       e.data = data; e.status = r.status; throw e;
     }
     return data;
@@ -518,11 +518,11 @@
     if (S.fatal) {
       out.push(h("div", { class: "banner" }, icon("alert"), h("div", { class: "t" },
         h("b", { text: S.fatal }),
-        h("span", { text: "The agent tries again every few seconds. If the message doesn't go away, close the agent window and double-click Start amazon_agent.bat." }))));
+        h("span", { text: "The agent tries again every few seconds. If the message doesn't go away, close this window and open amazon_agent again from its shortcut (or Start amazon_agent.bat)." }))));
     } else if (!S.connected && (st || S.down)) {
       out.push(h("div", { class: "banner warn" }, icon("alert"), h("div", { class: "t" },
         h("b", { text: "Lost connection to the agent window" }),
-        h("span", { text: "Reconnecting by itself. If it doesn't come back, double-click Start amazon_agent.bat." }))));
+        h("span", { text: "Reconnecting by itself. If it doesn't come back, open amazon_agent again from its shortcut (or Start amazon_agent.bat)." }))));
     }
     const loading = $("#page .loading");
     if (loading) loading.textContent = S.fatal ? "The agent couldn't load. The message above says why." : "Connecting to the agent…";

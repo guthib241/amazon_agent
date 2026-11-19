@@ -15,6 +15,7 @@ log = get_logger("activity")
 
 PURPOSE_TEXT = {
     "judge_relevance": "check which keywords fit your product",
+    "second_opinion": "double-check the most important keywords",
     "cluster_intents": "group keywords by what shoppers want",
     "write_listings": "write 3 listing drafts",
     "repair_listing_main": "fix rule problems in a draft",

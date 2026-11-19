@@ -65,6 +65,7 @@ CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; c
 # Every job the AI model can do, with the model tier it uses (see ai_tasks.py).
 JOBS = [
     ("judge_relevance", "Check which keywords fit your product", "fast"),
+    ("second_opinion", "Double-check the top keywords", "main"),
     ("cluster_intents", "Group keywords by what shoppers want", "fast"),
     ("extract_card", "Sort your notes into a product card", "main"),
     ("propose_seeds", "Suggest seed search terms", "main"),
@@ -274,11 +275,13 @@ class AgentUI:
             steps.append({"name": name, "label": STEP_LABELS[name], "status": r.status if r else "not_started",
                           "message": (r.message if r else "") or ""})
         state, msg = last_known_state(self.ledger, slug)
+        published = False
+        history = read_csv_dicts(pdir / "log" / "listing_versions.csv")
         current = next((st["name"] for st in steps if st["status"] != "done"), None)
         nxt = self.next_action(slug, current, state, s, msg)
         if state == "complete":
-            versions = read_csv_dicts(pdir / "log" / "listing_versions.csv")
-            last = versions[-1] if versions else None
+            last = history[-1] if history else None
+            published = bool(last and last.get("published_on"))
             if last and not last.get("published_on"):
                 who = "The agent approved" if last.get("approved_by", "").startswith("agent") else "You approved"
                 msg = (f"{who} draft {last['draft_version']} {last['variant']}. Paste it into Seller Central, "
@@ -287,6 +290,9 @@ class AgentUI:
             else:
                 msg = "Up to date. Add fresh keyword files any time and the agent refreshes the drafts."
         return {
+            "published": state == "complete" and published,
+            "ever_approved": bool(history),
+            "ever_published": any(v.get("published_on") for v in history),
             "slug": slug, "brand": card["brand"], "product_name": card["product_name"], "store": card["store"],
             "language": card["language"], "language_name": LANGUAGE_NAMES.get(card["language"], card["language"]),
             "steps": steps, "state": state, "message": msg,
@@ -375,6 +381,7 @@ class AgentUI:
             "settings": {"model_fast": s.model_fast, "model_main": s.model_main, "model_strong": s.model_strong,
                          "budget_total_usd": s.budget_total_usd, "budget_daily_usd": s.budget_daily_usd,
                          "share_keyword_text": s.share_keyword_text, "strong_review": s.strong_review,
+                         "second_opinion": s.second_opinion,
                          "auto_seeds": s.auto_seeds, "auto_approve": s.auto_approve, "auto_retry": s.auto_retry,
                          "auto_run_on_files": s.auto_run_on_files, "batch_mode": s.batch_mode,
                          "watch_downloads": s.watch_downloads, "watch_folder": s.watch_folder,
@@ -394,6 +401,7 @@ class AgentUI:
             },
             "platform": platform.system(),
             "data_dir": str(s.data_dir),
+            "checklist": self.checklist(s, products),
         }
 
     @staticmethod
@@ -406,6 +414,34 @@ class AgentUI:
         if amazon_connected:
             hosts |= sandbox_hosts(s.spapi_region)
         return sorted({h.lower() for h in hosts})
+
+    def checklist(self, s: Settings, products: list[dict]) -> list[dict]:
+        """Getting started, worked out from what is already done (nothing to tick by hand)."""
+        ok = [p for p in products if not p.get("error")]
+
+        def step_done(name: str) -> bool:
+            return any(st["name"] == name and st["status"] == "done" for p in ok for st in p["steps"])
+
+        last = self.ledger.last_run()
+        items = [
+            ("key", "Add your Anthropic API key", bool(s.api_key), "#/settings"),
+            ("product", "Add your first product", bool(ok), "#/new"),
+            ("card", "Finish its product card", step_done("card"), f"#/product/{ok[0]['slug']}/card" if ok else "#/new"),
+            ("seeds", "Choose seed search terms", step_done("seeds"),
+             f"#/product/{ok[0]['slug']}/overview" if ok else "#/new"),
+            ("files", "Add keyword files from Seller Central", step_done("files"),
+             f"#/product/{ok[0]['slug']}/files" if ok else "#/new"),
+            ("run", "Run the agent once", bool(last and last.get("finished_at")), "#/"),
+            ("approve", "Approve a draft", step_done("approval") or any(p.get("ever_approved") for p in ok),
+             f"#/product/{ok[0]['slug']}/drafts" if ok else "#/new"),
+            ("published", "Paste it into Seller Central and mark it published",
+             any(p.get("published") or p.get("ever_published") for p in ok),
+             f"#/product/{ok[0]['slug']}/history" if ok else "#/new"),
+        ]
+        if IS_WINDOWS:
+            items.append(("schedule", "Let Windows run it every night", self.schedule_status().get("installed", False),
+                          "#/settings"))
+        return [{"key": k, "text": t, "done": bool(d), "href": h} for k, t, d, h in items]
 
     def estimate(self) -> dict:
         if self._estimate and time.monotonic() - self._estimate[0] < 20:
@@ -658,6 +694,8 @@ class AgentUI:
 
     # ------------------------------------------------------------ agent page
     def job_model(self, s: Settings, purpose: str, tier: str) -> str:
+        if purpose == "second_opinion" and not s.second_opinion:
+            return ""
         if tier == "fast":
             return s.model_fast
         if tier == "main":
@@ -781,7 +819,324 @@ class AgentUI:
             "metrics": read_csv_dicts(pdir / "log" / "metrics.csv"),
             "metrics_fields": METRICS_HEADER[2:],
             "folder": str(pdir),
+            "quality": read_json(pdir / "processed" / "quality.json", None),
+            "choices": read_json(pdir / "keyword_choices.json", {}) or {},
+            "published_dates": [v.get("published_on") for v in read_csv_dicts(pdir / "log" / "listing_versions.csv")
+                                if v.get("published_on")],
         }
+
+    # ------------------------------------------------------------ keyword explorer
+    def keywords_all(self, slug: str) -> dict:
+        pdir = self.product_dir(slug)
+        scored = read_json(pdir / "processed" / "keywords_scored.json", []) or []
+        plan = read_json(pdir / "processed" / "keyword_plan.json", {}) or {}
+        in_title = set(plan.get("title_keywords", []))
+        rows = []
+        for k in scored:
+            extra = k.get("extra") or {}
+            rows.append({
+                "norm": k["norm"], "term": k["term"], "score": k["score"], "label": k["label"],
+                "ai_label": k.get("ai_label"), "second": k.get("second_opinion"), "eligible": k["eligible"],
+                "used": k["eligible"] and k["label"] in ("exact", "close"), "why": k["excluded_because"],
+                "volume": k.get("volume"), "sqp_volume": extra.get("sqp_volume"), "sfr": k.get("sfr"),
+                "sources": k.get("sources", []), "signals": k.get("signals", []), "opportunity": k.get("opportunity"),
+                "pinned": k.get("pinned", False), "blocked": k.get("blocked", False), "in_plan": k["term"] in in_title,
+                "brand": k.get("brand_found", ""), "words": k.get("words"),
+            })
+        return {"keywords": rows, "choices": read_json(pdir / "keyword_choices.json", {}) or {},
+                "scored_at": datetime.fromtimestamp((pdir / "processed" / "keywords_scored.json").stat().st_mtime)
+                .astimezone().isoformat(timespec="minutes") if (pdir / "processed" / "keywords_scored.json").exists() else None}
+
+    def keyword_choice(self, slug: str, body: dict) -> dict:
+        """Pin (always consider, put in the title if it fits) or block a keyword. Rules still apply to pins."""
+        pdir = self.product_dir(slug)
+        norm = str(body.get("norm", "")).strip()
+        action = body.get("action")
+        if not norm or action not in ("pin", "block", "clear"):
+            raise ApiError(400, "Bad request.")
+        path = pdir / "keyword_choices.json"
+        ch = read_json(path, {}) or {}
+        pins = [n for n in ch.get("pin", []) if n != norm]
+        blocks = [n for n in ch.get("block", []) if n != norm]
+        if action == "pin":
+            if len(pins) >= 10:
+                raise ApiError(400, "You can pin up to 10 keywords. Unpin one first.")
+            pins.append(norm)
+        elif action == "block":
+            blocks.append(norm)
+        atomic_write_json(path, {"pin": pins, "block": blocks})
+        self.ledger.event("keyword_choice", f"{action} {norm}", slug)
+        # The scoring step notices the change by itself on the next run (no AI cost for rescoring).
+        activity.Activity(self.ledger, None).emit(
+            "info", {"pin": "You pinned", "block": "You blocked", "clear": "You cleared"}[action] + f" '{norm}'",
+            detail="Takes effect on the next run (rescoring costs nothing).", product=slug)
+        return {"ok": True, "choices": {"pin": pins, "block": blocks}}
+
+    # ------------------------------------------------------------ file check
+    def _raw_path(self, slug: str, rel: str) -> Path:
+        raw = (self.product_dir(slug) / "raw").resolve()
+        target = (raw / rel).resolve()
+        if raw not in target.parents or not target.is_file():
+            raise ApiError(400, "File not found.")
+        return target
+
+    def file_inspect(self, slug: str, rel: str) -> dict:
+        from ..keywords.importers import MAPPINGS_FILE, inspect_file
+
+        path = self._raw_path(slug, rel)
+        mappings = read_json(self.product_dir(slug) / "raw" / MAPPINGS_FILE, {}) or {}
+        try:
+            info = inspect_file(path, mappings.get(rel))
+        except Exception as exc:
+            raise ApiError(400, f"Couldn't read this file: {exc}") from exc
+        return {**info, "path": rel, "mapping": mappings.get(rel)}
+
+    def file_mapping(self, slug: str, body: dict) -> dict:
+        from ..keywords.importers import MAPPINGS_FILE, inspect_file
+
+        rel = str(body.get("path", ""))
+        path = self._raw_path(slug, rel)
+        m = body.get("mapping")
+        mpath = self.product_dir(slug) / "raw" / MAPPINGS_FILE
+        mappings = read_json(mpath, {}) or {}
+        if m is None:
+            mappings.pop(rel, None)
+        else:
+            if not isinstance(m, dict):
+                raise ApiError(400, "Bad request.")
+            clean = {}
+            for k in ("header_row", "term", "volume", "sfr"):
+                v = m.get(k)
+                if v in (None, "", -1):
+                    clean[k] = None
+                elif isinstance(v, int) and 0 <= v < 500:
+                    clean[k] = v
+                else:
+                    raise ApiError(400, "Bad column choice.")
+            if clean.get("term") is None:
+                raise ApiError(400, "Choose the column that holds the search terms.")
+            if m.get("type") in ("poe", "tst", "sqp", "other"):
+                clean["type"] = m["type"]
+            mappings[rel] = clean
+        atomic_write_json(mpath, mappings)
+        self.ledger.event("file_mapping", rel, slug)
+        info = inspect_file(path, mappings.get(rel))
+        return {"ok": True, **info, "path": rel, "mapping": mappings.get(rel)}
+
+    # ------------------------------------------------------------ versions and coverage
+    def draft_versions(self, slug: str) -> dict:
+        pdir = self.product_dir(slug)
+        out = []
+        ddir = pdir / "drafts"
+        for vdir in sorted([p for p in ddir.iterdir() if p.is_dir()] if ddir.exists() else []):
+            data = read_json(vdir / "variants.json", None)
+            if not data:
+                continue
+            out.append({"version": vdir.name, "created_at": data.get("created_at"),
+                        "variants": [{k: v.get(k) for k in ("label", "title", "item_highlights", "bullets",
+                                                            "description", "backend", "coverage")}
+                                     | {"ok": (v.get("report") or {}).get("ok", False)}
+                                     for v in data.get("variants", [])]})
+        return {"versions": out, "approved": read_csv_dicts(pdir / "log" / "listing_versions.csv")}
+
+    def coverage_grid(self, slug: str, top: int = 20) -> dict:
+        from ..textutil import stopwords, words
+
+        pdir = self.product_dir(slug)
+        card = load_card(pdir)
+        sw = stopwords(card["language"])
+        scored = read_json(pdir / "processed" / "keywords_scored.json", []) or []
+        top_kw = [k for k in scored if k["eligible"] and k["label"] in ("exact", "close")][:top]
+        version = latest_version(pdir)
+        data = read_json(pdir / "drafts" / version / "variants.json", {}) if version else {}
+        variants = (data or {}).get("variants", [])
+        cols = []
+        for v in variants:
+            shown = " ".join([v.get("title", ""), v.get("item_highlights", "")] + list(v.get("bullets") or []))
+            have_shown = set(words(shown))
+            have_all = have_shown | set(words(v.get("backend", "")))
+            title_words = set(words(v.get("title", "")))
+            cells = []
+            for k in top_kw:
+                need = set(words(k["term"])) - sw
+                where = "title" if need <= title_words else "shown" if need <= have_shown else \
+                    "backend" if need <= have_all else "missing"
+                cells.append({"where": where, "missing": sorted(need - have_all)})
+            cols.append({"label": v.get("label"), "cells": cells})
+        return {"version": version, "rows": [{"term": k["term"], "score": k["score"], "volume": k.get("volume"),
+                                             "sqp_volume": (k.get("extra") or {}).get("sqp_volume")} for k in top_kw],
+                "variants": cols}
+
+    # ------------------------------------------------------------ test bench
+    def bench_state(self) -> dict:
+        from .. import bench
+
+        s = self.settings()
+        live = self.ledger.live_run()
+        return {"latest": bench.latest(s), "history": bench.history(s),
+                "estimate_usd": bench.estimate_usd(s) if s.api_key else None,
+                "searches": sum(len(p["terms"]) for p in bench.PRODUCTS),
+                "running": bool(live and live.get("mode") == "bench") or getattr(self, "_bench_starting", False)
+                and self.worker_alive()}
+
+    def start_bench(self) -> dict:
+        s = self.settings()
+        if not s.api_key:
+            raise ApiError(400, "Add your API key first. The test bench uses the real AI models.", code="no_key")
+        if s.stop_file.exists():
+            raise ApiError(409, "The agent is paused. Press Resume first.")
+        if self.worker_alive() or self.ledger.live_run():
+            raise ApiError(409, "A run is already going. The test bench can start when it finishes.")
+        self._spawn(["bench", "--unattended"], "bench")
+        self._bench_starting = True
+        self.ledger.event("ui_bench", "test bench started from the UI")
+        return {"ok": True}
+
+    def _spawn(self, args: list[str], mode: str) -> None:
+        s = self.settings()
+        cmd = [sys.executable, "-m", "amazon_agent", *args]
+        kwargs: dict = {"cwd": str(s.root), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                        "stderr": subprocess.DEVNULL}
+        if IS_WINDOWS:
+            kwargs["creationflags"] = 0x08000000 | 0x00000200  # no window, own process group
+        env = dict(os.environ)
+        env["AMAZON_AGENT_DATA_DIR"] = str(s.data_dir)
+        env["AMAZON_AGENT_RUN_MODE"] = mode
+        kwargs["env"] = env
+        self.worker = subprocess.Popen(cmd, **kwargs)
+
+    # ------------------------------------------------------------ spending, alerts, search
+    def spending(self) -> dict:
+        s = self.settings()
+        return {"days": self.ledger.spending_by_day(30), "daily_limit": s.budget_daily_usd,
+                "total": round(self.ledger.committed_total(), 6), "limit": s.budget_total_usd,
+                "by_product": [{"product": r["product"] or "general", "usd": round(r["usd"] or 0, 6)}
+                               for r in self.ledger.spending_by_product()]}
+
+    def alerts(self) -> list[dict]:
+        return self.ledger.activity_search("", limit=150, kinds=("error", "warn"))
+
+    def activity_find(self, q: str) -> list[dict]:
+        return list(reversed(self.ledger.activity_search(q[:100], limit=300)))
+
+    # ------------------------------------------------------------ health and backup
+    def backups_dir(self) -> Path:
+        return self.settings().data_dir / "backups"
+
+    def health(self) -> dict:
+        import shutil
+
+        s = self.settings()
+        checks = []
+
+        def add(state: str, name: str, text: str, fix: str = ""):
+            checks.append({"state": state, "name": name, "text": text, "fix": fix})
+
+        add("ok" if sys.version_info >= (3, 11) else "err", "Python", f"Python {platform.python_version()}",
+            "" if sys.version_info >= (3, 11) else "Install Python 3.11 or newer.")
+        try:
+            probe = s.state_dir / ".write_check"
+            atomic_write_text(probe, "ok")
+            probe.unlink()
+            add("ok", "Data folder", f"Can save files in {s.data_dir}")
+        except OSError as exc:
+            add("err", "Data folder", f"Can't save files: {exc}", "Check the folder isn't read-only or full.")
+        try:
+            free = shutil.disk_usage(s.data_dir).free
+            gb = free / 1e9
+            add("ok" if gb >= 1 else "warn" if gb >= 0.3 else "err", "Disk space", f"{gb:.1f} GB free",
+                "" if gb >= 1 else "Free some space; the agent needs room for files and backups.")
+        except OSError as exc:
+            add("warn", "Disk space", f"Couldn't check: {exc}")
+        add("ok" if self.ledger.integrity_ok() else "err", "Progress database",
+            "No damage found" if self.ledger.integrity_ok() else "The progress database is damaged",
+            "" if self.ledger.integrity_ok() else "Restore the latest backup (see README, 'Backups').")
+        add("ok" if s.api_key else "warn", "API key", "Saved" if s.api_key else "Not added yet",
+            "" if s.api_key else "Add it in Settings.")
+        left = s.budget_total_usd - self.ledger.committed_total()
+        add("ok" if left > 2 else "warn" if left > 0.5 else "err", "Spending",
+            f"${left:.2f} left of ${s.budget_total_usd:.2f}", "" if left > 2 else "Raise the limit in Settings (never above $100).")
+        sb = sandbox.status()
+        add("ok" if sb["on"] else "warn", "Sandbox (this window)", "On" if sb["on"] else "Off in this window",
+            "" if sb["on"] else "Start the app with Start amazon_agent.bat.")
+        last = self.ledger.last_run()
+        if last:
+            words = {"ok": "finished", "running": "running now", "paused": "paused", "crashed": "stopped by a problem",
+                     "interrupted": "interrupted (it continues next time)"}
+            add("ok" if last["status"] in ("ok", "running", "paused") else "warn", "Last run",
+                words.get(last["status"], last["status"]))
+            checks[-1]["ts"] = last.get("finished_at") or last["started_at"]
+        backups = self.list_backups()
+        if backups:
+            age = (datetime.now().astimezone() - datetime.fromisoformat(backups[0]["created"])).days
+            add("ok" if age <= 7 else "warn", "Backup", "Last backup" if age <= 7 else f"Last backup is {age} days old",
+                "" if age <= 7 else "Make a fresh backup.")
+            checks[-1]["ts"] = backups[0]["created"]
+        else:
+            add("warn", "Backup", "No backup yet", "Press Make a backup.")
+        if IS_WINDOWS:
+            sch = self.schedule_status()
+            add("ok" if sch.get("installed") else "warn", "Schedule", sch.get("text", ""),
+                "" if sch.get("installed") else "Set it up in Settings > Schedule.")
+        return {"checks": checks, "backups": backups,
+                "ok": all(c["state"] == "ok" for c in checks)}
+
+    def list_backups(self) -> list[dict]:
+        d = self.backups_dir()
+        out = []
+        for f in sorted(d.glob("backup_*.zip"), reverse=True) if d.exists() else []:
+            st = f.stat()
+            out.append({"name": f.name, "size": st.st_size,
+                        "created": datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec="seconds")})
+        return out
+
+    def make_backup(self, keep: int = 5) -> dict:
+        """Zip of your products, settings and progress (not the AI answer cache). Kept in data/backups."""
+        import zipfile
+
+        s = self.settings()
+        d = self.backups_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        final = d / f"backup_{stamp}.zip"
+        tmp = d / f".backup_{stamp}.zip.tmp"
+        db = d / f".ledger_{stamp}.sqlite"
+        skip_top = {"cache", "backups", "logs"}
+        try:
+            self.ledger.backup_to(db)
+            with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                for root, dirs, files in os.walk(s.data_dir):
+                    rel_root = Path(root).relative_to(s.data_dir)
+                    if rel_root.parts and rel_root.parts[0] in skip_top:
+                        dirs[:] = []
+                        continue
+                    for name in files:
+                        rel = rel_root / name
+                        if rel.as_posix().startswith("state/ledger.sqlite") or name.endswith(".tmp") or name == "STOP":
+                            continue
+                        z.write(Path(root) / name, rel.as_posix())
+                z.write(db, "state/ledger.sqlite")
+                z.writestr("RESTORE.txt", "To restore: close amazon_agent, then unzip this file into your data "
+                                          f"folder ({s.data_dir}), replacing the files there.\n")
+            os.replace(tmp, final)
+        finally:
+            for f in (tmp, db):
+                if f.exists():
+                    f.unlink()
+        for old in self.list_backups()[keep:]:
+            (d / old["name"]).unlink()
+        self.ledger.event("backup", final.name)
+        activity.Activity(self.ledger, None).info(f"Made a backup: {final.name}",
+                                                  detail=f"{final.stat().st_size // 1024} KB in {d}")
+        return {"ok": True, "name": final.name, "size": final.stat().st_size}
+
+    def backup_path(self, name: str) -> Path:
+        if not re.fullmatch(r"backup_\d{8}-\d{6}\.zip", name or ""):
+            raise ApiError(404, "Not found.")
+        p = self.backups_dir() / name
+        if not p.is_file():
+            raise ApiError(404, "Not found.")
+        return p
 
     # ------------------------------------------------------------ actions
     def start_run(self, product: str | None = None) -> dict:
@@ -794,16 +1149,8 @@ class AgentUI:
             self.product_dir(product)
         if not list_products(s):
             raise ApiError(400, "Add a product first.")
-        cmd = [sys.executable, "-m", "amazon_agent", "run", "--unattended"] + ([product] if product else [])
-        kwargs: dict = {"cwd": str(s.root), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
-                        "stderr": subprocess.DEVNULL}
-        if IS_WINDOWS:
-            kwargs["creationflags"] = 0x08000000 | 0x00000200  # no window, own process group
-        env = dict(os.environ)
-        env["AMAZON_AGENT_DATA_DIR"] = str(s.data_dir)
-        env["AMAZON_AGENT_RUN_MODE"] = "ui"
-        kwargs["env"] = env
-        self.worker = subprocess.Popen(cmd, **kwargs)
+        self._spawn(["run", "--unattended"] + ([product] if product else []), "ui")
+        self._bench_starting = False
         self.ledger.event("ui_run", f"run started from the UI ({product or 'all products'})")
         return {"ok": True, "pid": self.worker.pid}
 
@@ -1172,9 +1519,32 @@ def _make_handler(app: AgentUI):
                         "Content-Disposition": 'attachment; filename="approved_listings.csv"'}, length=len(body))
                     self.wfile.write(body)
                     return
+                if url.path == "/api/bench":
+                    return self._json(200, app.bench_state())
+                if url.path == "/api/spending":
+                    return self._json(200, app.spending())
+                if url.path == "/api/alerts":
+                    return self._json(200, app.alerts())
+                if url.path == "/api/activity/search":
+                    return self._json(200, app.activity_find((q.get("q") or [""])[0]))
+                if url.path == "/api/health":
+                    return self._json(200, app.health())
+                m = re.fullmatch(r"/api/backup/([\w.\-]+)", url.path)
+                if m:
+                    return self._file(app.backup_path(m.group(1)), "application/zip")
                 m = re.fullmatch(r"/api/products/([\w\-]+)", url.path)
                 if m:
                     return self._json(200, app.product_detail(m.group(1)))
+                m = re.fullmatch(r"/api/products/([\w\-]+)/(keywords|versions|coverage|inspect)", url.path)
+                if m:
+                    slug, what = m.groups()
+                    if what == "keywords":
+                        return self._json(200, app.keywords_all(slug))
+                    if what == "versions":
+                        return self._json(200, app.draft_versions(slug))
+                    if what == "coverage":
+                        return self._json(200, app.coverage_grid(slug))
+                    return self._json(200, app.file_inspect(slug, (q.get("path") or [""])[0]))
                 return self._json(404, {"error": "Not found."})
             except ApiError as exc:
                 return self._fail(exc.status, {"error": exc.message, **exc.extra})
@@ -1193,6 +1563,16 @@ def _make_handler(app: AgentUI):
             body = path.read_bytes()
             self._headers(200, CONTENT_TYPES.get(path.suffix, "application/octet-stream"), length=len(body))
             self.wfile.write(body)
+
+        def _file(self, path: Path, ctype: str):
+            size = path.stat().st_size
+            self._headers(200, ctype, {"Content-Disposition": f'attachment; filename="{path.name}"'}, length=size)
+            with open(path, "rb") as f:
+                while True:
+                    chunk = f.read(256 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
 
         def _stream(self, after: int):
             # Everything the first message needs is read before the stream starts, so a problem here (a broken
@@ -1274,6 +1654,10 @@ def _make_handler(app: AgentUI):
                     return self._json(200, app.amazon_test())
                 if p == "/api/amazon/remove":
                     return self._json(200, app.amazon_remove())
+                if p == "/api/bench/run":
+                    return self._json(200, app.start_bench())
+                if p == "/api/backup":
+                    return self._json(200, app.make_backup())
                 if p == "/api/inbox":
                     return self._json(200, app.inbox_action(self._json_body()))
                 if p == "/api/inbox/scan":
@@ -1307,6 +1691,8 @@ def _make_handler(app: AgentUI):
                         ("drafts", "check"): lambda: app.draft_check(slug, body),
                         ("sqp", "fetch"): lambda: app.amazon_fetch_sqp(slug),
                         ("drafts", "save"): lambda: app.draft_save(slug, body),
+                        ("keywords", "choice"): lambda: app.keyword_choice(slug, body),
+                        ("files", "mapping"): lambda: app.file_mapping(slug, body),
                     }
                     fn = routes.get((action, sub))
                     if fn:

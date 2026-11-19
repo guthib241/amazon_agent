@@ -38,6 +38,9 @@ def finish_variant(v: dict, *, card: dict, store: StoreRules, scored: list[dict]
                                 limit_bytes=store.backend_max_bytes)
     v["report"] = check_listing(v, c, store, brands).to_dict()
     v["coverage"] = coverage(shown, scored, c["language"], v["backend"])
+    from ..textutil import contains_phrase
+    pins = [k["term"] for k in scored if k.get("pinned")]
+    v["missing_pins"] = [p for p in pins if not contains_phrase(shown, p)]
     return v
 
 

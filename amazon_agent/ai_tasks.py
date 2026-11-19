@@ -80,7 +80,8 @@ RELEVANCE_LABELS = ("exact", "close", "loose", "unrelated", "wrong_attribute")
 RELEVANCE_SCHEMA = obj({"items": arr(obj({"id": INT, "label": enum(*RELEVANCE_LABELS), "brand": STR}))})
 
 
-def judge_relevance(llm: LLM, facts: dict, items: list[dict], language: str, product: str) -> list[dict]:
+def judge_relevance(llm: LLM, facts: dict, items: list[dict], language: str, product: str,
+                    tier: str = "fast", purpose: str = "judge_relevance") -> list[dict]:
     """items: [{id, term}] -> [{id, label, brand}]"""
     system = (
         "You judge how well Amazon search terms match one product. For each term pick one label:\n"
@@ -95,8 +96,8 @@ def judge_relevance(llm: LLM, facts: dict, items: list[dict], language: str, pro
         f"Terms are in {_lang(language)}. Judge only from the product facts given. Return every id exactly once."
     ) + _facts_block(facts)
     user = "Search terms:\n" + _input_block({"terms": items})
-    data = llm.json(tier="fast", purpose="judge_relevance", system=system, user=user, schema=RELEVANCE_SCHEMA,
-                    max_tokens=12000, effort="low", product=product, step="relevance")
+    data = llm.json(tier=tier, purpose=purpose, system=system, user=user, schema=RELEVANCE_SCHEMA,
+                    max_tokens=12000, effort="low" if tier == "fast" else "medium", product=product, step="relevance")
     return data["items"]
 
 
@@ -162,7 +163,8 @@ def write_listings(llm: LLM, *, facts: dict, brand: str, store: StoreRules, lang
     system = writer_rules(brand, store, language) + (
         "\n\nKEYWORD PLAN: 'title_keywords' are ranked by importance. 'groups' are shopper intents for the bullets. "
         "'target_phrases' are long-tail searches to include once, word for word, in the title or a bullet, but only "
-        "where true.\n"
+        "where true. 'must_include' are phrases the seller chose: include each one word for word in the title or a "
+        "bullet in every variant.\n"
         "Write 3 variants:\n"
         "A = title packs the highest-ranked title keywords that fit;\n"
         "B = the most natural, readable title that still leads with the top product-type keyword;\n"

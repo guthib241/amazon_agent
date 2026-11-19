@@ -30,12 +30,19 @@ def brand_list(card: dict, brands_seen: list[str], ai_brands: list[str]) -> list
     card = normalise(card)
     own = norm_text(card["brand"])
     skip = {norm_text(x) for x in card["not_a_brand"]} | GENERIC_BRANDS | {own}
+    allowed = compatible_text(card)
     out = {}
     for b in list(brands_seen) + list(ai_brands) + card["competitor_brands"]:
         nb = norm_text(b)
-        if nb and nb not in skip and len(nb) >= 2:
+        if nb and nb not in skip and len(nb) >= 2 and not contains_phrase(allowed, b):
             out[nb] = b.strip()
     return sorted(out.values(), key=str.lower)
+
+
+def compatible_text(card: dict) -> str:
+    """Names the product really works with ('iPhone 16'): allowed in keywords and listing text."""
+    c = normalise(card)
+    return " ".join(c["works_with"])
 
 
 # ---------------------------------------------------------------- relevance
@@ -135,7 +142,52 @@ def run_relevance(*, llm: LLM | None, card: dict, keywords: list[dict], store_pa
     return results
 
 
+# ---------------------------------------------------------------- second opinion
+CAUTION = {"exact": 3, "close": 2, "loose": 1, "unrelated": 0, "wrong_attribute": 0}
+
+
+def second_opinion(*, llm: LLM, card: dict, keywords: list[dict], results: dict, store_path: Path, product: str,
+                   top_n: int = 30) -> int:
+    """The writing model re-checks the keywords most likely to go into the title. If the two disagree, the
+    more careful answer wins. Saved, so each keyword is double-checked once per product card."""
+    saved = read_json(store_path, None) or {}
+    prelim = score_keywords(card, keywords, results, [])
+    todo = [k for k in prelim if k["eligible"] and k["label"] in ("exact", "close")
+            and "second" not in results.get(k["norm"], {})][:top_n]
+    if not todo:
+        return 0
+    act = activity.current()
+    act.info(f"Double-checking the top {len(todo)} keywords with {activity.model_name(llm.model_for('main'))}")
+    items = [{"id": i, "term": k["term"]} for i, k in enumerate(todo)]
+    answer = ai_tasks.judge_relevance(llm, writer_facts(card), items, normalise(card)["language"], product,
+                                      tier="main", purpose="second_opinion")
+    by_id = {a["id"]: a for a in answer}
+    changed = 0
+    for i, k in enumerate(todo):
+        a = by_id.get(i)
+        if a is None:
+            continue
+        r = results[k["norm"]]
+        first, second = r["label"], a["label"]
+        final = first if CAUTION.get(first, 0) <= CAUTION.get(second, 0) else second
+        if second == "wrong_attribute":
+            final = "wrong_attribute"
+        if final != first:
+            changed += 1
+        r.update({"first": first, "second": second, "label": final})
+        if a.get("brand", "").strip() and not r.get("brand"):
+            r["brand"] = a["brand"].strip()
+    saved["results"] = results
+    atomic_write_json(store_path, saved)
+    act.info(f"Second opinion changed {changed} of {len(todo)} keywords" if changed
+             else f"Second opinion agreed on all {len(todo)} keywords")
+    return changed
+
+
 # ---------------------------------------------------------------- scoring
+LABEL_REASON = {"unrelated": "a different product", "unjudged": "not checked yet",
+                "wrong_attribute": "asks for something your product doesn't have (would mislead shoppers)"}
+
 def _opportunity(extra: dict) -> tuple[float, list[str]]:
     """0..1, higher = easier to win. Uses only numbers from your own downloads (kept on this PC)."""
     parts, why = [], []
@@ -162,8 +214,15 @@ def _log_scores(values: list[int | None]) -> list[float]:
     return [math.log10(1 + v) / math.log10(1 + mx) if v and mx > 0 else 0.0 for v in values]
 
 
-def score_keywords(card: dict, keywords: list[dict], relevance: dict, brands: list[str]) -> list[dict]:
+def score_keywords(card: dict, keywords: list[dict], relevance: dict, brands: list[str],
+                   choices: dict | None = None) -> list[dict]:
+    """choices = {"pin": [norm...], "block": [norm...]} from the seller (keyword explorer)."""
+    from .attributes import conflict
+
     card = normalise(card)
+    compatible = compatible_text(card)
+    pins = set((choices or {}).get("pin", []))
+    blocks = set((choices or {}).get("block", []))
     own = card["brand"]
     number_text = number_facts_text(card)
     seeds = {norm_text(s) for s in card["seed_words"]}
@@ -177,8 +236,13 @@ def score_keywords(card: dict, keywords: list[dict], relevance: dict, brands: li
         rel = relevance.get(k["norm"], {})
         label = rel.get("label", "unjudged")
         reasons = []
+        hard = []                      # Amazon rules: even a pin can't override these
+        misleading = conflict(k["term"], card) if label in ("exact", "close", "loose") else None
+        if misleading:
+            label = "wrong_attribute"
         other_brand = next((b for b in brands if contains_phrase(k["term"], b)), "")
-        if rel.get("brand") and norm_text(rel["brand"]) != norm_text(own):
+        if rel.get("brand") and norm_text(rel["brand"]) != norm_text(own) \
+                and not contains_phrase(compatible, rel["brand"]):
             other_brand = other_brand or rel["brand"]
         own_brand = bool(own) and contains_phrase(k["term"], own)
         vol_score = max(poe_scores[idx], sqp_scores[idx])
@@ -194,18 +258,26 @@ def score_keywords(card: dict, keywords: list[dict], relevance: dict, brands: li
         elif extra.get("clicks_mine"):
             bonus += 0.03
             signals.append(f"you got {extra['clicks_mine']} clicks from this search")
-        score = 0.55 * LABEL_SCORE.get(label, 0.0) + 0.35 * vol_score + 0.10 * opp + bonus
+        pinned, blocked = k["norm"] in pins, k["norm"] in blocks
+        if pinned and label not in ("exact", "close"):
+            label = "close"
+        score = 0.55 * LABEL_SCORE.get(label, 0.0) + 0.35 * vol_score + 0.10 * opp + bonus + (1.0 if pinned else 0.0)
         if label in ("unrelated", "wrong_attribute", "unjudged"):
-            reasons.append(f"relevance: {label}")
+            reasons.append(f"misleading: {misleading}" if misleading else LABEL_REASON.get(label, label))
         if other_brand:
-            reasons.append(f"other brand: {other_brand}")
+            hard.append(f"other brand: {other_brand}")
         if own_brand:
-            reasons.append("own brand (already first in the title)")
+            hard.append("own brand (already first in the title)")
         if find_asins(k["term"]):
-            reasons.append("contains an ASIN")
+            hard.append("contains an ASIN")
         bad_numbers = unsupported_numbers(k["term"], number_text)
         if bad_numbers:
-            reasons.append("number not in product card: " + ", ".join(bad_numbers))
+            hard.append("number not in product card: " + ", ".join(bad_numbers))
+        if blocked:
+            reasons.append("you blocked it")
+        if pinned and not blocked:
+            reasons = []
+        reasons += hard
         eligible = not reasons
         out.append({
             **k,
@@ -216,6 +288,10 @@ def score_keywords(card: dict, keywords: list[dict], relevance: dict, brands: li
             "signals": signals,
             "score": round(score, 4) if eligible else 0.0,
             "eligible": eligible,
+            "pinned": pinned and eligible,
+            "blocked": blocked,
+            "ai_label": rel.get("label", "unjudged"),
+            "second_opinion": rel.get("second"),
             "excluded_because": "; ".join(reasons),
             "words": len(k["norm"].split()),
         })
@@ -306,7 +382,8 @@ def run_clusters(*, llm: LLM | None, card: dict, scored: list[dict], use_ai: boo
 def build_plan(scored: list[dict], groups: list[dict], share_text: bool) -> dict:
     by_norm = {k["norm"]: k for k in scored}
     eligible = [k for k in scored if k["eligible"]]
-    title_kw = [k["term"] for k in eligible if k["label"] in ("exact", "close")][:25]
+    pinned = [k["term"] for k in eligible if k.get("pinned")]
+    title_kw = (pinned + [k["term"] for k in eligible if k["label"] in ("exact", "close") and not k.get("pinned")])[:25]
     ranked_groups = []
     for g in groups:
         members = sorted((by_norm[n] for n in g["terms"]
@@ -326,9 +403,9 @@ def build_plan(scored: list[dict], groups: list[dict], share_text: bool) -> dict
         return 0.45 * k["volume_score"] + 0.3 * k.get("opportunity", 0.5) + 0.15 * proof + 0.1 * has_data
     targets = [k["term"] for k in sorted(long_tail, key=lambda k: -target_value(k))[:3]]
     plan = {"title_keywords": title_kw, "groups": [{k: v for k, v in g.items() if k != "weight"} for g in ranked_groups[:6]],
-            "target_phrases": targets}
+            "target_phrases": targets, "must_include": pinned[:5]}
     if not share_text:
-        plan = {"title_keywords": [], "groups": [], "target_phrases": [],
+        plan = {"title_keywords": [], "groups": [], "target_phrases": [], "must_include": pinned[:5],
                 "note": "keyword text sharing is off (LLM_SHARE_KEYWORD_TEXT=no); write from facts and seed words"}
     return plan
 

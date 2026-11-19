@@ -48,7 +48,7 @@ install_path() {
   case "$1" in
     */__pycache__/*|*.pyc|*.pyo) ;;
     amazon_agent/*|scripts/*|docs/*|data/templates/*) printf '%s' "$1" ;;
-    config/store_overrides.example.yaml|README.md|requirements.txt|pyproject.toml|.env.example) printf '%s' "$1" ;;
+    config/store_overrides.example.yaml|README.md|LICENSE|requirements.txt|pyproject.toml|.env.example) printf '%s' "$1" ;;
     agent.bat|"Start amazon_agent.bat"|launch_app.pyw) printf '%s' "$1" ;;
     installer/amazon_agent.ico) printf '%s' "amazon_agent.ico" ;;
     installer/install.ps1) printf '%s' "installer/install.ps1" ;;
@@ -57,7 +57,7 @@ install_path() {
 required=(
   amazon_agent/__init__.py amazon_agent/__main__.py amazon_agent/cli.py amazon_agent/ui/static/index.html
   scripts/install_windows_task.ps1 config/store_overrides.example.yaml data/templates/product_card.yaml
-  README.md requirements.txt pyproject.toml .env.example agent.bat "Start amazon_agent.bat" launch_app.pyw
+  README.md LICENSE requirements.txt pyproject.toml .env.example agent.bat "Start amazon_agent.bat" launch_app.pyw
   amazon_agent.ico installer/install.ps1
 )
 

@@ -35,7 +35,7 @@ PYTHON_ARGS = ["/quiet", "InstallAllUsers=0", "Include_launcher=1", "InstallLaun
 
 # [I-5]: what Setup puts in the install folder (install path -> repo path), besides whole folders
 TOP_LEVEL_FILES = {
-    "README.md": "README.md", "requirements.txt": "requirements.txt", "pyproject.toml": "pyproject.toml",
+    "README.md": "README.md", "LICENSE": "LICENSE", "requirements.txt": "requirements.txt", "pyproject.toml": "pyproject.toml",
     ".env.example": ".env.example", "agent.bat": "agent.bat", "Start amazon_agent.bat": "Start amazon_agent.bat",
     "launch_app.pyw": "launch_app.pyw", "amazon_agent.ico": "installer/amazon_agent.ico",
     "config/store_overrides.example.yaml": "config/store_overrides.example.yaml",

@@ -113,4 +113,4 @@ Details: [installing](docs/guide.md#use-it-on-your-windows-pc) and [building the
 
 <br>
 
-<p align="center"><sub>Version 0.5<br>Not affiliated with or endorsed by Amazon. Amazon and Seller Central are trademarks of Amazon.com, Inc. or its affiliates.</sub></p>
+<p align="center"><sub>Version 0.5. Licensed under the <a href="LICENSE">Apache License 2.0</a>.<br>Not affiliated with or endorsed by Amazon. Amazon and Seller Central are trademarks of Amazon.com, Inc. or its affiliates.</sub></p>

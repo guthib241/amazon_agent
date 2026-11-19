@@ -600,7 +600,8 @@ def has_console() -> bool:
 
 
 def message_box(text: str, title: str = "amazon_agent", error: bool = True) -> None:
-    if not IS_WINDOWS:
+    # AMAZON_AGENT_NO_MESSAGEBOX=1 (tests, GitHub's Windows checks): a box nobody can click OK on would wait forever.
+    if not IS_WINDOWS or os.environ.get("AMAZON_AGENT_NO_MESSAGEBOX") == "1":
         return
     try:
         import ctypes

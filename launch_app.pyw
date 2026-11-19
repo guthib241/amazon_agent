@@ -22,7 +22,8 @@ def show_error(text):
             sys.stderr.write(text + "\n")
     except (OSError, ValueError):
         pass
-    if sys.platform == "win32":
+    # AMAZON_AGENT_NO_MESSAGEBOX=1 (tests, GitHub's Windows checks): a box nobody can click OK on would wait forever.
+    if sys.platform == "win32" and os.environ.get("AMAZON_AGENT_NO_MESSAGEBOX") != "1":
         try:
             import ctypes
 

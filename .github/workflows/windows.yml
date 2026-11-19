@@ -50,6 +50,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Nobody can click OK on a message box on GitHub's machines: it would wait until the job's time limit.
+  AMAZON_AGENT_NO_MESSAGEBOX: "1"
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -76,10 +80,11 @@ jobs:
           cache-dependency-path: requirements.txt
 
       - name: Install the packages
-        run: python -m pip install --disable-pip-version-check -r requirements.txt pytest
+        run: python -m pip install --disable-pip-version-check -r requirements.txt pytest pytest-timeout
 
       - name: Run the test suite
-        run: python -m pytest -q -p no:cacheprovider -ra
+        # A stuck test fails after 5 minutes with its name and stack instead of using up the job's time.
+        run: python -m pytest -q -p no:cacheprovider -ra --timeout=300
 
   scripts-windows:
     runs-on: windows-latest

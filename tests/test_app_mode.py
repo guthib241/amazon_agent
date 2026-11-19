@@ -717,6 +717,20 @@ def test_shortcut_file_runs_the_app_command(monkeypatch):
 
 
 def test_shortcut_file_says_what_went_wrong_if_the_agent_cannot_load(monkeypatch, capsys):
+    import ctypes
+
+    boxes = []
+
+    class _User32:      # stand-in for Windows: a real box would wait for a click (this test once hung on Windows)
+        def MessageBoxW(self, hwnd, text, title, flags):
+            boxes.append(text)
+            return 1
+
+    class _Windll:
+        user32 = _User32()
+
+    monkeypatch.setattr(ctypes, "windll", _Windll(), raising=False)
+    monkeypatch.delenv("AMAZON_AGENT_NO_MESSAGEBOX", raising=False)
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setitem(sys.modules, "amazon_agent.cli", None)          # as if the file were missing
     with pytest.raises(SystemExit) as e:
@@ -724,6 +738,32 @@ def test_shortcut_file_says_what_went_wrong_if_the_agent_cannot_load(monkeypatch
     assert e.value.code == 1
     err = capsys.readouterr().err
     assert "amazon_agent could not start" in err and "Setup again" in err
+    if sys.platform == "win32":                                          # the seller sees the same text in a box
+        assert len(boxes) == 1 and "amazon_agent could not start" in boxes[0]
+    else:
+        assert boxes == []
+
+
+def test_no_message_box_when_switched_off(monkeypatch):
+    import ctypes
+
+    boxes = []
+
+    class _Windll:
+        class user32:   # noqa: N801
+            @staticmethod
+            def MessageBoxW(*a):
+                boxes.append(a)
+                return 1
+
+    monkeypatch.setattr(ctypes, "windll", _Windll(), raising=False)
+    monkeypatch.setattr(app_launcher, "IS_WINDOWS", True)
+    monkeypatch.setenv("AMAZON_AGENT_NO_MESSAGEBOX", "1")
+    app_launcher.message_box("hello")
+    assert boxes == []
+    monkeypatch.delenv("AMAZON_AGENT_NO_MESSAGEBOX")
+    app_launcher.message_box("hello")
+    assert len(boxes) == 1
 
 
 def test_shortcut_file_is_plain_ascii():

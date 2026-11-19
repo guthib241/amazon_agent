@@ -262,17 +262,21 @@ def test_agent_page_counts_calls_per_job(ui):
 def test_adding_files_starts_a_run_in_auto_mode(ui):
     started = []
     ui.start_run = lambda slug=None: started.append(slug) or {"ok": True}
-    ui.auto_run_delay_s = 0.1
+    # The app waits 4 s; 1 s here still groups two uploads on a slow CI machine (0.1 s did not on Windows).
+    ui.auto_run_delay_s = 1.0
     slug = js(call(ui, "/api/products", "POST", {"card": CARD}))["slug"]
     data = (SAMPLES / "poe_search_terms.csv").read_bytes()
     call(ui, f"/api/products/{slug}/files?kind=poe&name=a.csv", "POST", raw=data)
     import time
-    time.sleep(0.4)
+    time.sleep(1.3)
     assert started == []                       # off by default
     call(ui, "/api/settings", "POST", {"auto_run_on_files": True})
     call(ui, f"/api/products/{slug}/files?kind=poe&name=b.csv", "POST", raw=data)
     call(ui, f"/api/products/{slug}/files?kind=poe&name=c.csv", "POST", raw=data)
-    time.sleep(0.5)
+    deadline = time.monotonic() + 5
+    while not started and time.monotonic() < deadline:
+        time.sleep(0.1)
+    time.sleep(1.3)                            # long enough for a second run to show up, if there were one
     assert started == [slug]                   # two files, one run
 
 

@@ -1,17 +1,34 @@
 """Progress ledger (local SQLite file): step states, AI spending, audit events, and the Amazon outbox.
 
 Everything the agent needs to resume after a restart lives here.
+
+AI spending is also kept in a small file next to the ledger (`ledger.sqlite.spending.json`, never in a backup),
+so putting back an older ledger (restoring a backup) never lowers the spending the $100 limit counts.
 """
 
 from __future__ import annotations
 
 import json
+import logging
+import math
+import os
 import sqlite3
 import threading
+import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
+
+from .fsutil import atomic_write_json, sha256_file
+
+log = logging.getLogger("amazon_agent.ledger")
+
+# Next to the ledger file, with names that start with the ledger's own name (a backup leaves them all out).
+SPENDING_SUFFIX = ".spending.json"      # spending record that a restore never rolls back
+RESTORE_SUFFIX = ".restore.json"        # put there by unzipping a backup; read once on the next start
+FLOOR_DAYS = 14                         # days of per-day spending kept in the spending record
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS steps (
@@ -97,6 +114,22 @@ class BudgetExceeded(Exception):
     """An AI model call would take spending over the seller's limit."""
 
 
+class SpendingRecordUnreadable(BudgetExceeded):
+    """The spending record is there but can't be read. No AI call is sent until it can: treating it as missing
+    would drop spending that a restored backup rolled back out of the ledger (the $100 limit would weaken)."""
+
+    def __init__(self, path: Path, reason: str):
+        self.reason = reason
+        super().__init__(
+            f"Stopped: the agent's spending record ({Path(path).name}) can't be read ({reason}), so the agent can't "
+            "be sure your spending limits hold. Nothing was sent. If another program (antivirus, OneDrive, a backup "
+            "tool) was holding the file, this clears by itself; if it stays, see README, 'Backups'.")
+
+
+class DamagedCopy(sqlite3.DatabaseError):
+    """The checked copy of the progress database failed SQLite's own check (the database is damaged)."""
+
+
 def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
@@ -124,15 +157,77 @@ SELECT COALESCE(SUM(CASE
     ELSE cost_usd END), 0)
 FROM llm_calls
 """
+_EPS = 1e-9          # the spending record counts only when it is above the ledger by more than rounding noise
+_SYNC = 1e-6         # a settled call brings the record back to the ledger's figure when they differ by less
+
+
+def _contribution(status: str, reserved_usd: float, cost_usd: float) -> float:
+    """What one llm_calls row adds to the committed spending (as _COMMITTED_SQL counts it)."""
+    return float(reserved_usd or 0) if status in ("reserved", "unknown_charge") else float(cost_usd or 0)
+
+
+def _fold(value) -> str:
+    """Case folding for search that works for every language (SQLite's LIKE folds only A-Z)."""
+    return "" if value is None else str(value).casefold()
+
+
+def _beat_fresh(row, max_age_s: int = 90) -> bool:
+    beat = row["heartbeat_at"] or row["started_at"]
+    try:
+        age = (datetime.now().astimezone() - datetime.fromisoformat(beat)).total_seconds()
+    except (TypeError, ValueError):
+        return False
+    return age <= max_age_s
+
+
+def apply_restore_note(path: Path) -> str | None:
+    """A backup holds the ledger and a note with the ledger's fingerprint. When the seller unzips the backup,
+    the old database's leftover -wal/-shm files stay in the folder, and SQLite would replay them onto the restored
+    file (undoing the restore or damaging it). So, before the ledger is opened: if the note is there and the
+    ledger file is exactly the one from the backup, those leftovers belong to the replaced database and are
+    removed. Returns the backup's name when a restore was finished here."""
+    path = Path(path)
+    note = path.with_name(path.name + RESTORE_SUFFIX)
+    if not note.exists():
+        return None
+    claimed = note.with_name(f"{note.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    try:
+        os.rename(note, claimed)        # only one process finishes the restore
+    except OSError:
+        return None
+    try:
+        info = json.loads(claimed.read_text(encoding="utf-8"))
+        want = info.get("ledger_sha256") if isinstance(info, dict) else None
+        if not want or not path.is_file() or sha256_file(path) != want:
+            return None                 # an old note: the ledger was not replaced by that backup's copy
+        for suffix in ("-wal", "-shm"):
+            leftover = path.with_name(path.name + suffix)
+            try:
+                leftover.unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("restore: couldn't remove %s: %s", leftover.name, exc)
+        return str(info.get("backup") or "a backup")
+    except (OSError, ValueError) as exc:
+        log.warning("restore note couldn't be read: %s", exc)
+        return None
+    finally:
+        try:
+            claimed.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class Ledger:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.spending_path = self.path.with_name(self.path.name + SPENDING_SUFFIX)
+        self._seen: dict | None = None      # the last spending record this process read or wrote
+        restored = apply_restore_note(self.path)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.path), timeout=60, isolation_level=None, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.create_function("agent_fold", 1, _fold, deterministic=True)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=FULL")
         self._conn.executescript(SCHEMA)
@@ -141,6 +236,112 @@ class Ledger:
             self._conn.execute("ALTER TABLE runs ADD COLUMN heartbeat_at TEXT")
         if "pid" not in cols:
             self._conn.execute("ALTER TABLE runs ADD COLUMN pid INTEGER")
+        try:
+            self._check_spending_record()
+            if restored:
+                self.event("restore", f"progress database restored from {restored}")
+                self.add_activity(run_id=None, product=None, step=None, kind="info",
+                                  text=f"Restored your progress from {restored}",
+                                  detail="AI spending made after that backup still counts toward your limits.")
+        except sqlite3.DatabaseError as exc:    # a damaged database still opens, so the health check can say so
+            log.warning("progress database problem at start: %s", exc)
+
+    # ---------- spending record (survives a restore) ----------
+    def _read_spending(self) -> dict | None:
+        """The spending record, or None only when there is none yet. A record that is there but can't be read or
+        makes no sense raises SpendingRecordUnreadable; it is never taken for a missing one."""
+        for attempt in range(5):
+            try:
+                raw = self.spending_path.read_text(encoding="utf-8")
+                break
+            except FileNotFoundError:
+                return None
+            except OSError as exc:      # Windows: antivirus, OneDrive or a backup tool holding it for a moment
+                if attempt == 4:
+                    raise SpendingRecordUnreadable(self.spending_path, str(exc)) from exc
+                time.sleep(0.1 * (attempt + 1))
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict) or not isinstance(data.get("days", {}), dict):
+                raise ValueError("not a spending record")
+            rec = {"total": float(data.get("total") or 0), "max_id": int(data.get("max_id") or 0),
+                   "inherited_upto": int(data.get("inherited_upto") or 0),
+                   "days": {str(k): float(v or 0) for k, v in data.get("days", {}).items()}}
+            if not all(math.isfinite(v) and v >= 0 for v in (rec["total"], *rec["days"].values())):
+                raise ValueError("spending that isn't a plain amount")
+        except (TypeError, ValueError) as exc:
+            raise SpendingRecordUnreadable(self.spending_path, "its contents are damaged") from exc
+        self._seen = {**rec, "days": dict(rec["days"])}    # a copy: callers change rec before writing it
+        return rec
+
+    def _write_spending(self, rec: dict) -> None:
+        keep = (date.today() - timedelta(days=FLOOR_DAYS)).isoformat()
+        rec = {**rec, "days": {d: round(v, 9) for d, v in sorted(rec["days"].items()) if d >= keep}}
+        rec["total"] = round(rec["total"], 9)
+        atomic_write_json(self.spending_path, rec)
+        self._seen = rec
+
+    def _shown_record(self) -> dict | None:
+        """For showing spending: the record, or the last one this process read or wrote when it can't be read
+        right now (the limits themselves are checked in reserve_llm, which refuses in that case)."""
+        try:
+            return self._read_spending()
+        except SpendingRecordUnreadable as exc:
+            log.warning("spending record couldn't be read (%s); showing the last one read", exc.reason)
+            return self._seen
+
+    def spending_record_problem(self) -> str | None:
+        """Why the spending record can't be read (no AI call is sent until it can), or None."""
+        try:
+            self._read_spending()
+        except SpendingRecordUnreadable as exc:
+            return exc.reason
+        return None
+
+    @staticmethod
+    def _top_call_id(c) -> int:
+        row = c.execute("SELECT seq FROM sqlite_sequence WHERE name='llm_calls'").fetchone()
+        top = c.execute("SELECT COALESCE(MAX(id), 0) FROM llm_calls").fetchone()[0]
+        return max(int(row[0]) if row else 0, int(top or 0))
+
+    def _catch_up(self, c, rec: dict) -> bool:
+        """Notice that an older ledger was put back (a restored backup): the record has seen AI calls this ledger
+        doesn't have. Then its spending keeps counting, and new calls get numbers the lost calls never had (so an
+        answer still on its way for one of them can't land on a new one). True when the record changed."""
+        if rec["max_id"] <= self._top_call_id(c):
+            return False
+        if c.execute("SELECT 1 FROM sqlite_sequence WHERE name='llm_calls'").fetchone():
+            c.execute("UPDATE sqlite_sequence SET seq=? WHERE name='llm_calls'", (rec["max_id"],))
+        else:
+            c.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('llm_calls', ?)", (rec["max_id"],))
+        rec["inherited_upto"] = rec["max_id"]
+        c.execute("INSERT INTO events(ts, product, kind, message) VALUES(?,?,?,?)",
+                  (now_iso(), None, "budget_note", "an older progress database was put back; AI spending "
+                                                   f"recorded before (${rec['total']:.4f}) still counts"))
+        return True
+
+    def _check_spending_record(self) -> None:
+        """Start the spending record, or catch up with a restored backup (see _catch_up). A record that is there
+        but can't be read is left alone (never rebuilt from the ledger); AI calls wait until it can be read."""
+        with self._tx() as c:
+            try:
+                rec = self._read_spending()
+            except SpendingRecordUnreadable as exc:
+                log.warning("spending record couldn't be read at start (%s); AI calls wait until it can", exc.reason)
+                return
+            if rec is None:
+                keep = (date.today() - timedelta(days=FLOOR_DAYS)).isoformat()
+                days = {r[0]: float(r[1]) for r in c.execute(
+                    "SELECT day, SUM(CASE WHEN status IN ('reserved', 'unknown_charge') THEN reserved_usd "
+                    "ELSE cost_usd END) FROM llm_calls WHERE day>=? GROUP BY day", (keep,))}
+                rec = {"total": float(c.execute(_COMMITTED_SQL).fetchone()[0]), "days": days,
+                       "max_id": self._top_call_id(c), "inherited_upto": 0}
+            elif not self._catch_up(c, rec):
+                return
+            try:
+                self._write_spending(rec)
+            except OSError as exc:
+                log.warning("spending record couldn't be saved: %s", exc)
 
     def close(self) -> None:
         with self._lock:
@@ -221,17 +422,33 @@ class Ledger:
                 "SELECT * FROM runs WHERE status='running' ORDER BY id DESC LIMIT 1").fetchone()
         if not row:
             return None
-        beat = row["heartbeat_at"] or row["started_at"]
-        try:
-            age = (datetime.now().astimezone() - datetime.fromisoformat(beat)).total_seconds()
-        except ValueError:
-            return None
-        return dict(row) if age <= max_age_s else None
+        return dict(row) if _beat_fresh(row, max_age_s) else None
 
     def last_run(self) -> dict | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 1").fetchone()
         return dict(row) if row else None
+
+    def last_agent_run(self, finished_only: bool = False, max_age_s: int = 90) -> dict | None:
+        """The newest run of the agent itself (test-bench runs left out), with 'live': True while it is
+        working now. A row still marked running whose heartbeat stopped is a run that ended unexpectedly
+        ('live': False). finished_only: only runs that ended normally or were stopped (status not running)."""
+        sql = "SELECT * FROM runs WHERE COALESCE(mode, '')<>'bench'"
+        if finished_only:
+            sql += " AND status<>'running'"
+        with self._lock:
+            row = self._conn.execute(sql + " ORDER BY id DESC LIMIT 1").fetchone()
+        if not row:
+            return None
+        return {**dict(row), "live": row["status"] == "running" and _beat_fresh(row, max_age_s)}
+
+    def agent_has_run(self) -> bool:
+        """True once a run of the agent itself (not the test bench) has finished its work or was paused."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM runs WHERE COALESCE(mode, '')<>'bench' AND status IN ('ok', 'paused') LIMIT 1"
+            ).fetchone()
+        return row is not None
 
     # ---------- activity ----------
     def add_activity(self, *, run_id, product, step, kind, text, detail="", done=None, total=None,
@@ -267,7 +484,11 @@ class Ledger:
         return [dict(r) for r in rows]
 
     def mark_runs_interrupted(self) -> int:
+        """Close runs left 'running' by a crash or power cut. Returns how many were runs of the agent itself: a
+        cut-off test bench is closed too, but it isn't an agent run that 'continues where it stopped'."""
         with self._tx() as c:
+            c.execute("UPDATE runs SET status='interrupted', finished_at=?, summary=? WHERE status='running' "
+                      "AND mode='bench'", (now_iso(), "the test bench was cut off before it finished"))
             cur = c.execute("UPDATE runs SET status='interrupted', finished_at=? WHERE status='running'", (now_iso(),))
             return cur.rowcount
 
@@ -298,13 +519,23 @@ class Ledger:
             )
 
     # ---------- AI model spending ----------
+    @staticmethod
+    def _at_least(ledger_value: float, recorded: float | None) -> float:
+        """The ledger's figure, or the spending record's when that is higher (an older ledger was put back)."""
+        return recorded if recorded is not None and recorded > ledger_value + _EPS else ledger_value
+
     def committed_total(self) -> float:
         with self._lock:
-            return float(self._conn.execute(_COMMITTED_SQL).fetchone()[0])
+            total = float(self._conn.execute(_COMMITTED_SQL).fetchone()[0])
+        rec = self._shown_record()
+        return self._at_least(total, rec["total"] if rec else None)
 
     def committed_day(self, day: str | None = None) -> float:
+        day = day or today()
         with self._lock:
-            return float(self._conn.execute(_COMMITTED_SQL + " WHERE day=?", (day or today(),)).fetchone()[0])
+            spent = float(self._conn.execute(_COMMITTED_SQL + " WHERE day=?", (day,)).fetchone()[0])
+        rec = self._shown_record()
+        return self._at_least(spent, rec["days"].get(day) if rec else None)
 
     def reserve_llm(
         self,
@@ -318,11 +549,16 @@ class Ledger:
         purpose: str,
         cache_key: str,
     ) -> int:
-        """Reserve the worst-case cost of a call before sending it. Raises BudgetExceeded if over a limit."""
+        """Reserve the worst-case cost of a call before sending it. Raises BudgetExceeded if over a limit, or when
+        the spending record can't be read (SpendingRecordUnreadable: the limits can't be checked, nothing is sent)."""
         day = today()
         with self._tx() as c:
-            total = float(c.execute(_COMMITTED_SQL).fetchone()[0])
-            daily = float(c.execute(_COMMITTED_SQL + " WHERE day=?", (day,)).fetchone()[0])
+            rec = self._read_spending()
+            if rec is not None:
+                self._catch_up(c, rec)      # (when the record couldn't be read at start)
+            total = self._at_least(float(c.execute(_COMMITTED_SQL).fetchone()[0]), rec["total"] if rec else None)
+            daily = self._at_least(float(c.execute(_COMMITTED_SQL + " WHERE day=?", (day,)).fetchone()[0]),
+                                   rec["days"].get(day) if rec else None)
             if total + worst_usd > budget_total:
                 raise BudgetExceeded(
                     f"Stopped: this call could cost up to ${worst_usd:.4f}; total AI spending would pass the "
@@ -338,11 +574,20 @@ class Ledger:
                    VALUES(?,?,?,?,?,?,?,?,?)""",
                 (now_iso(), day, product, step, purpose, model, cache_key, "reserved", worst_usd),
             )
-            return int(cur.lastrowid)
+            call_id = int(cur.lastrowid)
+            # Booked in the spending record before the reservation is final; if that fails, nothing is sent.
+            rec = rec or {"total": 0.0, "days": {}, "max_id": 0, "inherited_upto": 0}
+            rec["total"] = total + worst_usd
+            rec["days"][day] = daily + worst_usd
+            rec["max_id"] = max(rec["max_id"], call_id)
+            self._write_spending(rec)
+            return call_id
 
     def settle_llm(self, call_id: int, *, status: str, cost_usd: float = 0.0, usage: dict | None = None, note: str = "") -> None:
         usage = usage or {}
         with self._tx() as c:
+            old = c.execute("SELECT id, day, status, reserved_usd, cost_usd FROM llm_calls WHERE id=?",
+                            (call_id,)).fetchone()
             c.execute(
                 """UPDATE llm_calls SET status=?, cost_usd=?, input_tokens=?, output_tokens=?,
                    cache_read_tokens=?, cache_write_tokens=?, note=? WHERE id=?""",
@@ -357,6 +602,34 @@ class Ledger:
                     call_id,
                 ),
             )
+            if old is not None:
+                self._settle_spending(c, old, _contribution(status, old["reserved_usd"], cost_usd))
+
+    def _settle_spending(self, c, old, new_amount: float) -> None:
+        """Carry a settled call into the spending record. A call from before a restore never lowers it (that
+        call may already be counted at its final cost from the time after the backup)."""
+        delta = new_amount - _contribution(old["status"], old["reserved_usd"], old["cost_usd"])
+        if abs(delta) <= _EPS:
+            return
+        try:
+            rec = self._read_spending()
+        except SpendingRecordUnreadable as exc:     # the ledger itself is right; the record is never rebuilt lower
+            log.warning("spending record couldn't be read to settle call %s: %s", old["id"], exc.reason)
+            return
+        if rec is None:
+            return
+        if old["id"] <= rec["inherited_upto"]:
+            delta = max(0.0, delta)
+        total_now = float(c.execute(_COMMITTED_SQL).fetchone()[0])
+        day_now = float(c.execute(_COMMITTED_SQL + " WHERE day=?", (old["day"],)).fetchone()[0])
+        # Never below the ledger; back in step with it when only rounding is left between them.
+        rec["total"] = total_now if rec["total"] + delta <= total_now + _SYNC else rec["total"] + delta
+        day_rec = rec["days"].get(old["day"], 0.0) + delta
+        rec["days"][old["day"]] = day_now if day_rec <= day_now + _SYNC else day_rec
+        try:
+            self._write_spending(rec)
+        except OSError as exc:              # the ledger itself is right; the record just stays higher
+            log.warning("spending record couldn't be saved: %s", exc)
 
     def record_cache_hit(self, *, model: str, product: str | None, step: str | None, purpose: str, cache_key: str) -> None:
         with self._tx() as c:
@@ -406,17 +679,23 @@ class Ledger:
             d["usd"] = round(d["usd"], 6)
         return out
 
-    def activity_search(self, query: str, limit: int = 200, kinds: tuple[str, ...] = ()) -> list[dict]:
-        """Search the whole activity history (newest first), by words in the text or detail."""
+    def activity_search(self, query: str, limit: int = 200, kinds: tuple[str, ...] = (),
+                        product: str | None = None) -> list[dict]:
+        """Search the whole activity history (newest first), by words in the text, detail or product name.
+        Upper and lower case match in every language. Every filter applies before the row limit."""
         sql = "SELECT * FROM activity WHERE 1=1"
         args: list = []
-        for word in (query or "").split()[:6]:
-            sql += " AND (text LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\' OR product LIKE ? ESCAPE '\\')"
+        for word in _fold(query).split()[:6]:
+            sql += (" AND (agent_fold(text) LIKE ? ESCAPE '\\' OR agent_fold(detail) LIKE ? ESCAPE '\\'"
+                    " OR agent_fold(product) LIKE ? ESCAPE '\\')")
             pat = "%" + word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             args += [pat, pat, pat]
         if kinds:
             sql += f" AND kind IN ({','.join('?' * len(kinds))})"
             args += list(kinds)
+        if product:
+            sql += " AND product=?"
+            args.append(product)
         sql += " ORDER BY id DESC LIMIT ?"
         args.append(int(limit))
         with self._lock:
@@ -429,17 +708,25 @@ class Ledger:
         return bool(row) and row[0] == "ok"
 
     def backup_to(self, target: Path) -> None:
-        """Consistent copy of the ledger, safe while a run is writing (SQLite backup API)."""
-        import sqlite3
-
+        """Consistent copy of the ledger, safe while a run is writing (SQLite backup API). The copy is one
+        self-contained file (no -wal file of its own) and is checked before this returns."""
         target = Path(target)
         target.parent.mkdir(parents=True, exist_ok=True)
         dest = sqlite3.connect(str(target))
         try:
             with self._lock:
                 self._conn.backup(dest)
+            dest.execute("PRAGMA journal_mode=DELETE")
+            try:
+                row = dest.execute("PRAGMA quick_check").fetchone()
+            except sqlite3.OperationalError:
+                raise                       # disk full, file busy: a problem making the copy, not damage
+            except sqlite3.DatabaseError as exc:    # 'database disk image is malformed'
+                raise DamagedCopy(f"the copy of the progress database is damaged ({exc})") from exc
         finally:
             dest.close()
+        if not row or row[0] != "ok":
+            raise DamagedCopy(f"the copy of the progress database is damaged ({row[0] if row else '?'})")
 
     def spending_by_purpose(self) -> list[dict]:
         with self._lock:

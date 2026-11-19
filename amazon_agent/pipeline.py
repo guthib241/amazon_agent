@@ -256,6 +256,9 @@ class ImportStep(Step):
                 activity.current().warn(f"Could not read {f['file']}", f["error"])
             else:
                 activity.current().info(f"Read {f['file'].split('/')[-1]}: {f['rows']} keywords ({kinds.get(f.get('type'), 'list')})")
+                if f.get("note"):           # [W-3] a saved column choice was for a different copy of this file
+                    activity.current().warn(f"Columns chosen earlier don't fit the new copy of {f['file'].split('/')[-1]}",
+                                            f["note"] + " Check the file on the Files tab if the numbers look wrong.")
         bad = [f for f in files_info if f.get("error")]
         n_ok = len(files_info) - len(bad)
         msg = f"{len(rows)} different keywords from {n_ok} file{'s' if n_ok != 1 else ''}"
@@ -297,19 +300,27 @@ class RelevanceStep(Step):
 class ScoreStep(Step):
     name = "score"
     outputs = ("processed/keywords_scored.json", "processed/brands.json")
+    # Raise when the scoring or brands.json changes meaning, so every product is re-scored once (no AI cost).
+    # 2: brands.json also holds the brands of things the product works with (kept out of the backend).
+    FORMAT = 2
 
     def fingerprint(self, ctx):
         return sha256_obj([_fhash(_p(ctx, "keywords_merged.json"), _p(ctx, "relevance.json"),
-                                  _p(ctx, "brands_seen.json"), ctx.pdir / "keyword_choices.json"), card_hash(ctx.card())])
+                                  _p(ctx, "brands_seen.json"), ctx.pdir / "keyword_choices.json"), card_hash(ctx.card()),
+                           self.FORMAT])
 
     def run(self, ctx):
         card = ctx.card()
         keywords = read_json(_p(ctx, "keywords_merged.json"), [])
         rel = (read_json(_p(ctx, "relevance.json"), {}) or {}).get("results", {})
         ai_brands = sorted({r["brand"] for r in rel.values() if r.get("brand")})
-        brands = brain.brand_list(card, read_json(_p(ctx, "brands_seen.json"), []), ai_brands)
+        seen = read_json(_p(ctx, "brands_seen.json"), [])
+        brands = brain.brand_list(card, seen, ai_brands)
         scored = brain.score_keywords(card, keywords, rel, brands, read_json(ctx.pdir / "keyword_choices.json", {}))
-        atomic_write_json(_p(ctx, "brands.json"), brands)
+        # brands.json is for the drafts: the writer, the rule checker and the backend packer. It keeps the brands of
+        # things the product works with: the rule checker allows those in the title and bullets (the card names
+        # them), and the backend never takes any brand.
+        atomic_write_json(_p(ctx, "brands.json"), brain.brand_list(card, seen, ai_brands, keep_compatible=True))
         atomic_write_json(_p(ctx, "keywords_scored.json"), scored)
         header = ["rank", "term", "score", "eligible", "relevance", "volume", "search_frequency_rank", "sources",
                   "words", "excluded_because"]
@@ -327,8 +338,12 @@ class PlanStep(Step):
     outputs = ("processed/clusters.json", "processed/keyword_plan.json")
 
     def fingerprint(self, ctx):
-        return sha256_obj([_fhash(_p(ctx, "keywords_scored.json")), facts_hash(ctx.card()), ctx.use_ai(),
-                           ctx.settings.model_fast])
+        parts = [_fhash(_p(ctx, "keywords_scored.json")), facts_hash(ctx.card()), ctx.use_ai(), ctx.settings.model_fast]
+        if not ctx.settings.share_keyword_text:
+            # C15: a plan built while sharing was on holds keyword text. use_ai() alone misses the switch when it was
+            # already off for another reason (no API key yet). Only added when off, so other plans stay as they are.
+            parts.append("no keyword text")
+        return sha256_obj(parts)
 
     def run(self, ctx):
         card = ctx.card()
@@ -341,7 +356,10 @@ class PlanStep(Step):
         atomic_write_csv(_p(ctx, "badge_targets.csv"), ["target_query", "volume", "search_frequency_rank", "score"], [
             [t, by_term.get(t, {}).get("volume"), by_term.get(t, {}).get("sfr"), by_term.get(t, {}).get("score")]
             for t in plan.get("target_phrases", [])])
-        run_quality(ctx)
+        pins = [k["term"] for k in scored if k.get("pinned")]
+        if pins and not ctx.settings.share_keyword_text:
+            activity.current().info("Keyword sharing with the AI model is off, so your pinned keywords are not sent to "
+                                    "the AI writer", "Add them to a draft yourself with Edit: " + ", ".join(pins[:10]))
         if groups:
             activity.current().info("Shopper intents: " + ", ".join(g["name"] for g in groups[:8]))
         if plan.get("target_phrases"):
@@ -349,12 +367,33 @@ class PlanStep(Step):
         return StepResult("done", f"{len(groups)} shopper intents, {len(plan.get('target_phrases', []))} long-tail targets")
 
 
-def run_quality(ctx: Ctx) -> list[dict]:
-    """Quality alarms: warn when results look wrong. New alarms go to the activity feed."""
+# Alarms about the keyword scores, and about the newest drafts (see keywords/quality.py). The rest (stale_files)
+# depend only on the files and the date.
+KEYWORD_ALARMS = {"few_relevant", "wrong_language", "many_brands", "none_usable"}
+DRAFT_ALARMS = {"no_passing_draft", "low_coverage", "top_missing", "pins_missing"}
+
+
+def _step_current(ctx: Ctx, step: Step, statuses: tuple[str, ...] = ("done",)) -> bool:
+    """True if the step's last result (one of `statuses`) was built from today's inputs."""
+    row = ctx.ledger.get_step(ctx.product, step.name)
+    if row is None or row.status not in statuses:
+        return False
+    try:
+        return row.fingerprint == step.fingerprint(ctx)
+    except Exception:
+        return False
+
+
+def run_quality(ctx: Ctx, *, scores_current: bool = True, drafts_current: bool = True) -> list[dict]:
+    """Quality alarms: warn when results look wrong. New alarms go to the activity feed.
+    Alarms about results that were not rebuilt from the current inputs are left out (an older run's drafts
+    compared with new keyword scores would give false warnings)."""
     from .keywords.quality import check
 
     old = {a["code"] for a in (read_json(_p(ctx, "quality.json"), {}) or {}).get("alarms", [])}
-    alarms = check(ctx.pdir, ctx.card())
+    alarms = [a for a in check(ctx.pdir, ctx.card())
+              if (scores_current or a["code"] not in KEYWORD_ALARMS)
+              and (drafts_current or a["code"] not in DRAFT_ALARMS)]
     atomic_write_json(_p(ctx, "quality.json"), {"checked_at": datetime.now().isoformat(timespec="seconds"),
                                                 "alarms": alarms})
     for a in alarms:
@@ -411,12 +450,16 @@ class WriteStep(Step):
         s = ctx.settings
         core = {"title": plan.get("title_keywords", [])[:12], "targets": plan.get("target_phrases", []),
                 "groups": [(g.get("name"), g.get("terms", [])[:5]) for g in plan.get("groups", [])]}
+        if plan.get("must_include"):   # pins: a new pin needs new drafts (left out when empty: no rewrite for that)
+            core["must_include"] = sorted(plan["must_include"])
         return sha256_obj([facts_hash(ctx.card()), _store_limits(ctx.store()), s.model_main, s.model_strong, core])
 
     def run(self, ctx):
         fp = self.fingerprint(ctx)
         card, store = ctx.card(), ctx.store()
         plan = read_json(_p(ctx, "keyword_plan.json"), {})
+        if not ctx.settings.share_keyword_text:
+            plan = brain.plan_without_keywords()   # C15: never send keyword text, whatever an older plan holds
         scored = read_json(_p(ctx, "keywords_scored.json"), [])
         brands = read_json(_p(ctx, "brands.json"), [])
         material = self.material(ctx, plan)
@@ -501,7 +544,6 @@ class ReviewStep(Step):
             activity.current().info(f"{activity.model_name(ctx.settings.model_strong)} recommends draft {review['recommended']}",
                                     review.get("reason", ""))
             rec = f"; the review recommends draft {review['recommended']}"
-        run_quality(ctx)
         return StepResult("done", f"Draft {version} checked{rec}")
 
 
@@ -589,7 +631,22 @@ STEP_NAMES = [s.name for s in STEPS]
 
 # ------------------------------------------------------------------ runner
 def run_product(ctx: Ctx) -> tuple[str, str]:
-    """Run steps until one waits, fails or the seller pauses. Returns (state, message)."""
+    """Run steps until one waits, fails or the seller pauses. Returns (state, message).
+    Then the quality alarms are checked, on every run (no AI, no cost): also when a step waits because nothing is
+    usable, and when every step was skipped (keyword files getting old)."""
+    state, message = _run_steps(ctx)
+    if state != "paused" and (ctx.pdir / "product_card.yaml").exists():
+        try:
+            activity.current().context(ctx.product, None)
+            # Scoring that stops because nothing is usable still writes the scores (and those alarms matter most).
+            run_quality(ctx, scores_current=_step_current(ctx, ScoreStep(), ("done", "waiting_user")),
+                        drafts_current=_step_current(ctx, WriteStep()))
+        except Exception as exc:  # the alarms must never stop the work
+            log.warning("quality check for %s failed: %s", ctx.product, exc)
+    return state, message
+
+
+def _run_steps(ctx: Ctx) -> tuple[str, str]:
     led = ctx.ledger
     if not (ctx.pdir / "product_card.yaml").exists():
         return "failed", f"no product card in {ctx.pdir}"
@@ -662,8 +719,8 @@ def run_product(ctx: Ctx) -> tuple[str, str]:
     return "complete", "All steps done"
 
 
-DEFAULT_COST = {"propose_seeds": 0.01, "judge_relevance": 0.002, "cluster_intents": 0.004, "write_listings": 0.08,
-                "repair_listing_main": 0.03, "review_listings": 0.07}
+DEFAULT_COST = {"propose_seeds": 0.01, "judge_relevance": 0.002, "second_opinion": 0.02, "cluster_intents": 0.004,
+                "write_listings": 0.08, "repair_listing_main": 0.03, "review_listings": 0.07}
 
 
 def estimate_run_cost(settings: Settings, ledger: Ledger, products: list[str] | None = None) -> dict:
@@ -699,14 +756,19 @@ def estimate_run_cost(settings: Settings, ledger: Ledger, products: list[str] | 
             continue
         if todo("import") or todo("relevance"):
             merged = read_json(pdir / "processed" / "keywords_merged.json", None)
+            judged = (read_json(pdir / "processed" / "relevance.json", {}) or {}).get("results", {})
+            judged = judged if isinstance(judged, dict) else {}
             if merged is None:
                 n = sum(max(1, f.stat().st_size // 80) for f in raw_files(pdir / "raw"))
             else:
-                judged = (read_json(pdir / "processed" / "relevance.json", {}) or {}).get("results", {})
                 n = sum(1 for k in merged if k["norm"] not in judged)
             if use_ai_keywords and n:
                 b = -(-n // 120)
                 cost += b * avg["judge_relevance"]; calls += b
+            # The writing model double-checks the top keywords: new keywords, or none double-checked yet.
+            if use_ai_keywords and settings.second_opinion and settings.model_main and \
+                    (n or not any(isinstance(r, dict) and "second" in r for r in judged.values())):
+                cost += avg["second_opinion"]; calls += 1
         if use_ai_keywords and (todo("plan") or todo("relevance")):
             cost += avg["cluster_intents"]; calls += 1
         if todo("write"):

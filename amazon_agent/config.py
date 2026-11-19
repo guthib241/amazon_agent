@@ -325,7 +325,13 @@ def load_settings(root: Path | None = None, env_file: Path | None = None, **over
     if env_path.exists():
         load_dotenv(env_path, override=False, encoding="utf-8")
 
-    data_dir = Path(overrides.get("data_dir") or _env("AMAZON_AGENT_DATA_DIR") or (root / "data"))
+    if overrides.get("data_dir"):
+        data_dir = Path(overrides["data_dir"])
+    else:
+        # A relative AMAZON_AGENT_DATA_DIR is inside the agent's folder, wherever agent.bat was started from.
+        data_dir = Path(_env("AMAZON_AGENT_DATA_DIR") or "data").expanduser()
+        if not data_dir.is_absolute():
+            data_dir = root / data_dir
 
     strong_raw = _env("LLM_MODEL_STRONG", DEFAULT_MODEL_STRONG)
     total = _env_float("LLM_BUDGET_TOTAL_USD", HARD_CEILING_USD)

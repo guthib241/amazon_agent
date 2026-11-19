@@ -124,6 +124,9 @@ def cmd_bench(args):
         return 1
     from . import bench
 
+    if settings.stop_file.exists():
+        print(bench.PAUSED_TEXT)
+        return 1
     if not args.no_sandbox:
         from . import sandbox
 
@@ -136,12 +139,33 @@ def cmd_bench(args):
     except AlreadyRunning as exc:
         print(exc)
         return 0
+    if r is None:
+        if not args.unattended:
+            print("\nPaused. The test bench stopped before it finished. "
+                  "To run it again: agent.bat resume, then agent.bat bench")
+        return 0
     if not args.unattended:
-        print(f"\nScore: {r['score']}% of searches used or skipped correctly (AI model alone: {r['score_ai_alone']}%)")
-        print(f"Labels right: {r['label_accuracy']}%   other brands found: {r['brand_detection']}%")
-        print(f"Wrongly used: {r['wrongly_used']}   wrongly skipped: {r['wrongly_skipped']}   cost ${r['cost_usd']:.4f}")
+        def pct(v):   # None: nothing to score (no answered search)
+            return "not scored" if v is None else f"{v}%"
+
+        if r["score"] is None:
+            print("\nNot scored: the AI model answered none of the searches, even when asked again. "
+                  f"Nothing was saved. Cost ${r['cost_usd']:.4f}")
+        else:
+            print(f"\nScore: {pct(r['score'])} of searches used or skipped correctly "
+                  f"(AI model alone: {pct(r['score_ai_alone'])})")
+            print(f"Labels right: {pct(r['label_accuracy'])}   other brands found: {pct(r['brand_detection'])}")
+            print(f"Wrongly used: {r['wrongly_used']}   wrongly skipped: {r['wrongly_skipped']}   "
+                  f"cost ${r['cost_usd']:.4f}")
+            for p in r["products"]:
+                if p["score"] is None:
+                    print(f"{p['product']}: not scored (the AI model answered none of its searches)")
         for m in r["mistakes"][:20]:
             print(f"  - {m['search']!r}: should {m['should']}, agent {m['did']} (AI said {m['ai_label']})")
+        if r.get("not_answered"):
+            print(f"Not answered by the AI model (left out of the score): {r['not_answered']}")
+            for m in r.get("not_answered_searches", [])[:20]:
+                print(f"  - {m['search']!r} ({m['product']})")
     return 0
 
 

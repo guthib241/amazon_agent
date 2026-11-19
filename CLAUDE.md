@@ -45,7 +45,7 @@ This project builds `amazon_agent`, a keyword research and listing optimisation 
 
 ## Keyword rules added in 0.5
 
-- Pins never override the hard rules (other brands, ASINs, numbers not in the card); `score_keywords` keeps those in `hard`.
+- Pins never override the hard rules (other brands, ASINs, numbers not in the card, searches the misleading-keyword guard refuses); `score_keywords` keeps those in `hard`.
 - Second opinion: the more careful label wins (`brain.CAUTION`); `wrong_attribute` from either model wins.
 - Names in the card's `works_with` are compatibility, not other brands.
 - When changing scoring or guards, run `tests/test_bench.py`: the gold answers must still score 100% with a perfect model.

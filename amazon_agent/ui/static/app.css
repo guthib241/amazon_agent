@@ -324,6 +324,8 @@ pre.paste { white-space: pre-wrap; word-break: break-word; background: var(--sur
 
 /* ---------- larger text (Settings > Appearance) ---------- */
 [data-size="large"] .main, [data-size="large"] .modal, [data-size="large"] .toast { zoom: 1.15; }
+/* zoom scales the box's height too: keep a tall dialog inside the window (90vh once zoomed) */
+[data-size="large"] .modal { max-height: calc(90vh / 1.15); }
 [data-size="large"] .nav a, [data-size="large"] .side-foot { font-size: 15.5px; }
 
 /* ---------- glossary tips ---------- */

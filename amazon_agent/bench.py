@@ -1,7 +1,7 @@
 """Test bench: measures how well the agent sorts keywords, with the real AI models, on known answers.
 
 About 100 sample searches for 4 products in 3 languages, each with the labels a careful seller would accept.
-Run it after adding the API key (Agent page, or `python -m amazon_agent bench`). It costs a few cents and goes
+Run it after adding the API key (Agent page, or `agent.bat bench`). It costs a few cents and goes
 through the normal spending limits. The score is the share of searches the agent would use or skip correctly.
 """
 
@@ -22,6 +22,8 @@ from .textutil import norm_keyword, norm_text
 
 USABLE = {"exact", "close"}
 NOT = ["wrong_attribute", "unrelated", "loose"]
+REASK_ROUNDS = 2   # searches the AI model left out are asked again, as the agent's relevance step does
+PAUSED_TEXT = "The agent is paused. Resume it first (Resume in the control panel, or: agent.bat resume)."
 
 
 def _t(term, *labels, brand=""):
@@ -129,13 +131,50 @@ PRODUCTS = [
 ]
 
 
+def _pct(part: int, whole: int) -> float | None:
+    """A share in percent, or None when there is nothing to count (no answered search is not a 0% score)."""
+    return round(100 * part / whole, 1) if whole else None
+
+
 def _brand_hit(found: str, expected: str) -> bool:
     f, e = norm_text(found or ""), norm_text(expected)
     return bool(f) and (e in f or f in e)
 
 
-def run_bench(settings: Settings, ledger: Ledger, llm: LLM, out_dir: Path | None = None) -> dict:
+def _relevance(llm: LLM, card: dict, keywords: list[dict], store: Path, should_stop) -> dict:
+    """The AI model's labels. Searches it left out are asked again (up to REASK_ROUNDS times), as the agent's
+    relevance step does. Each round must be a question not asked before: a repeated question is answered from the
+    saved copy without asking the model. Only the missing searches are sent, and if that exact list was sent before
+    (the model answered none of it), the same searches go in a new order, which is a new question. A rerun of the
+    bench asks the same questions again, so it gets the same saved answers at no cost."""
+    def questions(kws: list[dict]) -> set[tuple]:   # run_relevance sends the list in batches of brain.BATCH
+        return {tuple(k["norm"] for k in kws[i:i + brain.BATCH]) for i in range(0, len(kws), brain.BATCH)}
+
     act = activity.current()
+    asked = questions(keywords)
+    results = brain.run_relevance(llm=llm, card=card, keywords=keywords, store_path=store, use_ai=True,
+                                  product="test-bench", should_stop=should_stop)
+    for _ in range(REASK_ROUNDS):
+        missing = [k for k in keywords if k["norm"] not in results]
+        if not missing:
+            break
+        # the missing searches in their own order first, then shifted by one place each time
+        orders = (missing[i:] + missing[:i] for i in range(len(missing)))
+        order = next((o for o in orders if not questions(o) & asked), None)
+        if order is None:   # every order of these searches was asked already (one search on its own)
+            break
+        asked |= questions(order)
+        act.info(f"The AI model did not answer {len(missing)} search{'es' if len(missing) != 1 else ''}; asking again")
+        results = brain.run_relevance(llm=llm, card=card, keywords=order, store_path=store, use_ai=True,
+                                      product="test-bench", should_stop=should_stop)
+    return results
+
+
+def run_bench(settings: Settings, ledger: Ledger, llm: LLM, out_dir: Path | None = None) -> dict:
+    """Raises brain.Stopped when the seller pauses (STOP file); no report is written then. When the AI model
+    answered none of the searches, the scores are None and nothing is saved either."""
+    act = activity.current()
+    should_stop = settings.stop_file.exists
     work = settings.state_dir / "bench"
     start_spend = ledger.committed_total()
     t0 = time.monotonic()
@@ -143,8 +182,10 @@ def run_bench(settings: Settings, ledger: Ledger, llm: LLM, out_dir: Path | None
         "fast": settings.model_fast, "main": settings.model_main if settings.second_opinion else ""}, "products": []}
     totals = {"n": 0, "right": 0, "alone_right": 0, "labels_n": 0, "labels_right": 0, "brands_n": 0, "brands_hit": 0,
               "wrongly_used": 0, "wrongly_skipped": 0}
-    mistakes = []
+    mistakes, unanswered = [], []
     for i, prod in enumerate(PRODUCTS, 1):
+        if should_stop():
+            raise brain.Stopped("paused during the test bench")
         card = normalise(prod["card"])
         name = f"{card['product_name']} ({card['store']})"
         act.context("test-bench", "bench")
@@ -155,18 +196,23 @@ def run_bench(settings: Settings, ledger: Ledger, llm: LLM, out_dir: Path | None
         store.parent.mkdir(parents=True, exist_ok=True)
         if store.exists():
             store.unlink()
-        results = brain.run_relevance(llm=llm, card=card, keywords=keywords, store_path=store, use_ai=True,
-                                      product="test-bench", should_stop=lambda: False)
+        results = _relevance(llm, card, keywords, store, should_stop)
         first = {k: dict(v) for k, v in results.items()}
+        if should_stop():
+            raise brain.Stopped("paused during the test bench")
         if settings.second_opinion:
             brain.second_opinion(llm=llm, card=card, keywords=keywords, results=results, store_path=store,
                                  product="test-bench")
         ai_brands = sorted({r["brand"] for r in results.values() if r.get("brand")})
         brands = brain.brand_list(card, [], ai_brands)
         scored = {k["norm"]: k for k in brain.score_keywords(card, keywords, results, brands)}
-        p = {"product": name, "n": 0, "right": 0}
+        p = {"product": name, "n": 0, "right": 0, "not_answered": 0}
         for t in prod["terms"]:
             n = norm_keyword(t["term"])
+            if n not in results:   # no answer even after asking again: not scored (the agent would ask once more)
+                p["not_answered"] += 1
+                unanswered.append({"product": name, "search": t["term"]})
+                continue
             got = scored[n]
             f = first.get(n, {})
             gold_usable = (not t["brand"]) and set(t["ok"]) <= USABLE
@@ -193,28 +239,42 @@ def run_bench(settings: Settings, ledger: Ledger, llm: LLM, out_dir: Path | None
                 totals["brands_n"] += 1
                 totals["brands_hit"] += _brand_hit(f.get("brand") or results.get(n, {}).get("brand", ""), t["brand"]) \
                     or bool(got["brand_found"])
-        p["score"] = round(100 * p["right"] / max(1, p["n"]), 1)
+        # None, not 0%: with no answered search there is nothing to score
+        p["score"] = _pct(p["right"], p["n"])
         report["products"].append(p)
-        act.emit("step_done", f"{p['score']}% sorted correctly ({p['right']} of {p['n']} searches)")
+        if p["score"] is None:
+            act.emit("step_done", f"Not scored: the AI model answered none of its {p['not_answered']} searches")
+        else:
+            act.emit("step_done", f"{p['score']}% sorted correctly ({p['right']} of {p['n']} searches)"
+                     + (f"; {p['not_answered']} not answered by the AI model" if p["not_answered"] else ""))
     act.context(None, None)
-    pct = lambda a, b: round(100 * a / max(1, b), 1)  # noqa: E731
     report.update({
         "finished_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "seconds": round(time.monotonic() - t0, 1),
         "cost_usd": round(ledger.committed_total() - start_spend, 4),
-        "score": pct(totals["right"], totals["n"]),
-        "score_ai_alone": pct(totals["alone_right"], totals["n"]),
-        "label_accuracy": pct(totals["labels_right"], totals["labels_n"]),
-        "brand_detection": pct(totals["brands_hit"], totals["brands_n"]),
+        # None when there was nothing to score (no answered search), never a made-up 0%
+        "score": _pct(totals["right"], totals["n"]),
+        "score_ai_alone": _pct(totals["alone_right"], totals["n"]),
+        "label_accuracy": _pct(totals["labels_right"], totals["labels_n"]),
+        "brand_detection": _pct(totals["brands_hit"], totals["brands_n"]),
         "searches": totals["n"], "wrongly_used": totals["wrongly_used"], "wrongly_skipped": totals["wrongly_skipped"],
         "mistakes": mistakes,
+        # Searches the AI model left out even after being asked again: kept out of every score above.
+        "not_answered": len(unanswered), "not_answered_searches": unanswered,
     })
+    if report["score"] is None:
+        # Nothing to record: the last real score (latest.json) and the earlier scores stay as they are.
+        act.emit("info", f"Test bench not scored: the AI model answered none of the {report['not_answered']} "
+                         "searches, even when asked again. Nothing was saved.",
+                 detail=f"Cost ${report['cost_usd']:.4f}.", done=len(PRODUCTS), total=len(PRODUCTS))
+        return report
     out_dir = out_dir or settings.reports_dir / "bench"
     stamp = datetime.now().strftime("%Y%m%d-%H%M")
     atomic_write_json(out_dir / f"bench_{stamp}.json", report)
     atomic_write_json(out_dir / "latest.json", report)
     act.emit("info", f"Test bench: {report['score']}% of searches used or skipped correctly "
-                     f"({report['wrongly_used']} wrongly used, {report['wrongly_skipped']} wrongly skipped)",
+                     f"({report['wrongly_used']} wrongly used, {report['wrongly_skipped']} wrongly skipped"
+                     + (f", {report['not_answered']} not answered" if report["not_answered"] else "") + ")",
              detail=f"AI alone: {report['score_ai_alone']}%. Cost ${report['cost_usd']:.4f}.",
              done=len(PRODUCTS), total=len(PRODUCTS))
     return report
@@ -233,14 +293,21 @@ def estimate_usd(settings: Settings) -> float:
     return round(usd * 2, 2)   # thinking tokens and retries
 
 
-def run_job(settings: Settings, ledger: Ledger, llm: LLM) -> dict:
-    """The bench as a run: one at a time with the pipeline, shown live in the panel, resumable by rerunning."""
+def run_job(settings: Settings, ledger: Ledger, llm: LLM) -> dict | None:
+    """The bench as a run: one at a time with the pipeline, shown live in the panel, resumable by rerunning.
+    Returns None when the seller paused it (STOP file)."""
     from .fsutil import SingleInstanceLock
 
     if not settings.api_key:
         raise SystemExit("The test bench needs the API key (Settings in the control panel).")
+    if settings.stop_file.exists():
+        raise SystemExit(PAUSED_TEXT)
     with SingleInstanceLock(settings.state_dir / "agent.lock"):
-        ledger.mark_runs_interrupted()
+        # Only an earlier test bench that was cut off is closed here. A cut-off agent run is left to the next agent
+        # run, which tells the seller it was interrupted and continues where it stopped.
+        for r in ledger.interrupted_runs():
+            if r.get("mode") == "bench":
+                ledger.finish_run(r["id"], "interrupted", "the test bench was cut off before it finished")
         run_id = ledger.start_run("bench")
         act = activity.Activity(ledger, run_id)
         activity.use(act)
@@ -251,10 +318,19 @@ def run_job(settings: Settings, ledger: Ledger, llm: LLM) -> dict:
                                   f"{sum(len(p['terms']) for p in PRODUCTS)} searches with known answers",
                      detail=f"Expected cost: under ${estimate_usd(settings):.2f}", done=0, total=len(PRODUCTS))
             report = run_bench(settings, ledger, llm)
-            status, summary = "ok", f"bench score {report['score']}%"
-            act.emit("run_end", "Test bench finished", detail=f"Score {report['score']}%", done=len(PRODUCTS),
-                     total=len(PRODUCTS))
+            if report["score"] is None:
+                status, summary = "ok", "bench not scored: the AI model answered none of the searches"
+                detail = "Not scored: the AI model answered none of the searches"
+            else:
+                status, summary = "ok", f"bench score {report['score']}%"
+                detail = f"Score {report['score']}%"
+            act.emit("run_end", "Test bench finished", detail=detail, done=len(PRODUCTS), total=len(PRODUCTS))
             return report
+        except brain.Stopped:
+            status, summary = "paused", "test bench paused"
+            act.context(None, None)
+            act.emit("run_end", "Test bench paused", detail="Resume the agent, then start the test bench again.")
+            return None
         except Exception as exc:
             act.error("The test bench stopped", detail=str(exc)[:300])
             summary = str(exc)[:200]

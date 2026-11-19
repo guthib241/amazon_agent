@@ -72,10 +72,10 @@ The agent runs from this folder: the setup script puts a private Python in `.ven
 ### Version 0.5: check the agent's work, and steer it
 
 - **Test bench** (Agent page, or `agent.bat bench`): about 110 sample searches for 4 made-up products in English, German and Japanese, with the answers a careful seller would accept. It runs your real models once (under $0.20; repeats reuse saved answers) and shows the share sorted correctly, searches wrongly used or wrongly skipped, and every mistake. Run it after adding your API key, and again after changing models.
-- **Misleading-keyword guard:** plain code (no AI) refuses searches that ask for a material, colour, audience or device model your product card says it isn't ("glass water bottle" for a steel bottle, "iPhone 16 Pro case" for an iPhone 16 case). Broader words are allowed ("metal" for steel, "green" for sage green).
+- **Misleading-keyword guard:** plain code (no AI) refuses searches that ask for a material, colour, audience or device model your product card says it isn't ("glass water bottle" for a steel bottle, "iPhone 16 Pro case" for an iPhone 16 case). Broader words are allowed ("metal" for steel, "green" for sage green). It reads searches in your listing's language (plus English for Hindi and Arabic listings) and knows these words mainly in English, German, French, Spanish and Italian, partly in Dutch, Portuguese and Japanese; the AI relevance check still judges every search.
 - **Second opinion:** the writing model re-checks the 30 keywords most likely to reach your title; when the two models disagree, the more careful answer wins. Once per keyword, about 1 to 3 cents per product. Switch it off in Settings.
-- **Names your product works with** ("iPhone 16" on a case) are no longer treated as other brands.
-- **Keyword explorer** (Keywords tab): every keyword with search, filters (used, not used, pinned, blocked, misleading, other brands) and sorting. **Pin** a keyword to put it in every draft or **block** it. Pins can't break Amazon's rules: other brands and facts your card doesn't state stay out.
+- **Names your product works with** ("iPhone 16" on a case) are no longer treated as other brands in the title and bullets. They never go into the backend search terms.
+- **Keyword explorer** (Keywords tab): every keyword with search, filters (used, not used, pinned, blocked, misleading, other brands) and sorting. **Pin** a keyword to put it in every draft or **block** it. Pins can't break Amazon's rules: other brands, misleading searches and facts your card doesn't state stay out (the explorer shows "Pinned, but not allowed"). With keyword text sharing off, pins aren't sent to the AI writer.
 - **File check** (Keyword files tab): see which columns the agent reads from a file and choose them yourself if it guessed wrong. Report-title lines above the table and stray one-letter values are skipped automatically.
 - **Things to check** (Overview): warnings when results look wrong, such as few keywords fitting, files in another language, or keyword files more than 4 weeks old.
 - **Drafts:** phone preview (what a phone shows of the title in search results), and a grid of your top 20 searches showing where each one appears in each draft (title, bullets, backend or missing).
@@ -85,7 +85,18 @@ The agent runs from this folder: the setup script puts a private Python in `.ven
 
 ### Backups
 
-Settings > Health and backups > **Make a backup** writes `data/backups/backup_<date>.zip`. It leaves out saved AI answers (they can be asked again) and logs. To restore, close the agent and unzip the backup into your `data` folder.
+Settings > Health and backups > **Make a backup** writes `data/backups/backup_<date>.zip` (the last 5 are kept). It leaves out saved AI answers (they can be asked again) and logs. A backup is checked before it is saved: if the progress database is damaged, no backup is made and your earlier backups are kept.
+
+To restore a backup:
+
+1. Close the agent (close its window) and make sure no run is going.
+2. In `data/state`, delete `ledger.sqlite-wal` and `ledger.sqlite-shm` if they are there. They belong to the progress database you are replacing; left in place, they can undo the restore or damage the database. Don't skip this step: for a backup made by an earlier version of the agent, nothing else removes them. (Backups made by this version also carry a note that lets the agent remove them the first time it starts after the restore.)
+3. Unzip the backup into your `data` folder, replacing the files there.
+4. Start the agent again. The activity feed says "Restored your progress from backup_<date>.zip".
+
+AI spending is never rolled back by a restore: the agent keeps its own spending record next to the progress database (`data/state/ledger.sqlite.spending.json`, never put in a backup), so money spent after the backup still counts toward the $100 ceiling and your daily limit. Don't delete that file.
+
+If the agent says its spending record can't be read, it sends no AI call until it can. When another program (antivirus, OneDrive, a backup tool) was holding the file, this clears by itself. If it stays, the file is damaged: close the agent, delete `data/state/ledger.sqlite.spending.json` and start again; the agent rebuilds it from the progress database. If you restored a backup earlier, spending made after that backup is then no longer counted, so check your spending on your Anthropic account and lower the limit in Settings to match.
 
 ### Sandbox and privacy
 

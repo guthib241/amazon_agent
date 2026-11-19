@@ -73,7 +73,9 @@ def _report_variant(act, v: dict, store: StoreRules) -> None:
 
 
 def _problems(v: dict) -> list[str]:
-    return [f"{e['field']}: {e['message']}" for e in v["report"]["errors"]]
+    """The problems the AI model can fix. The backend search terms are packed by code (the model never sees or
+    changes them), so their problems are left out: a repair can't fix them, and they quote download words (C15)."""
+    return [f"{e['field']}: {e['message']}" for e in v["report"]["errors"] if e["field"] != "backend"]
 
 
 def write_drafts(*, llm: LLM, card: dict, store: StoreRules, plan: dict, scored: list[dict], brands: list[str],
@@ -95,7 +97,7 @@ def write_drafts(*, llm: LLM, card: dict, store: StoreRules, plan: dict, scored:
         variants[i] = free_fix(v, card=c, store=store, scored=scored, brands=brands, act=act)
     ladder = ["main", "main"] + (["strong"] if llm.has_strong() else [])
     for tier in ladder:
-        failing = [i for i, v in enumerate(variants) if not v["report"]["ok"]]
+        failing = [i for i, v in enumerate(variants) if _problems(v)]
         if not failing:
             break
         for i in failing:

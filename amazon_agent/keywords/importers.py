@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..fsutil import sha256_file
 from ..textutil import find_asins, norm_keyword, norm_text
 
 SUPPORTED = {".csv", ".tsv", ".txt", ".xlsx", ".xlsm"}
@@ -192,11 +193,77 @@ def _real_term(n: str) -> bool:
     return len(n) >= 2 or bool(re.search(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", n))
 
 
+_NUMBER = re.compile(r"[<>~≤≥]?\s*[$€£¥₹]?[-+]?\d[\d\s.,'\u00a0\u202f]*(?:%|[kKmM])?\+?")
+# What a number column shows when it has no value: neither a number nor a column name.
+_NO_VALUE = {"-", "--", "–", "—", "n/a", "na", "#n/a", "?"}
+
+
+def _no_value(cell: str) -> bool:
+    return cell.strip().casefold() in _NO_VALUE
+
+
+def _is_number(cell: str) -> bool:
+    """A count, share or price ('1,234', '40.2%', '$1.20', '12k', '< 100', '10k+'), not a name."""
+    return bool(_NUMBER.fullmatch(cell.strip()))
+
+
+def _words(cell: str) -> set[str]:
+    return {w for w in norm_text(cell).split() if len(w) >= 2 and re.search(r"[^\W\d_]", w)}
+
+
+def _reads_like(cell: str, vals: list[str]) -> bool:
+    """The cell reads like the values under it (one more entry of the list, not the column's name): it is one of
+    them, or at least half of its words are words of theirs ('water bottle kids' above 'water bottle gym')."""
+    n = norm_text(cell)
+    if any(norm_text(v) == n for v in vals):
+        return True
+    words = _words(cell)
+    vocab = set().union(*(_words(v) for v in vals)) if vals else set()
+    return bool(words) and 2 * len(words & vocab) >= len(words)
+
+
+def _heading_under_titles(rows: list[list[str]], first: int) -> bool:
+    """True when row `first` (the first one with 2 or more filled cells) is the heading of a table under
+    report-title lines, so the one-cell lines above it can be skipped. A heading holds no numbers and names the
+    columns below it. A search volume, search frequency rank or ASIN column name is never a search term, so it
+    marks the heading however many title lines there are. Weaker signs count only under 1-3 one-cell lines, and
+    only when no cell is a no-value mark ('-', 'n/a') or reads like an entry of its column: a brand column name,
+    or a name above a column of numbers ('-' and 'n/a' left out). Otherwise the one-cell lines may be keywords of
+    a list without a heading (a notes or volume column filled only further down, a typed list with a comma in one
+    line), and they are read, not dropped: a title line read as a keyword is easier to see and block than a
+    keyword that silently goes missing."""
+    lead = [r for r in rows[:first] if any(c.strip() for c in r)]
+    if not lead:
+        return False
+    head = [c.strip() for c in rows[first]]
+    if any(_is_number(c) for c in head if c):
+        return False
+    hnorm = [norm_text(c) for c in head]
+    if any(h and (any(x in h for x in SFR_HINTS + VOLUME_HINTS) or _has_word(h, ASIN_HINTS)) for h in hnorm):
+        return True
+    if len(lead) > 3 or any(_no_value(c) for c in head):
+        return False
+    below = [r for r in rows[first + 1:first + 201] if any(c.strip() for c in r)]
+    cols = [[r[i].strip() for r in below if i < len(r) and r[i].strip() and not _no_value(r[i])]
+            for i in range(len(head))]
+    if any(name and _reads_like(name, vals) for name, vals in zip(head, cols)):
+        return False
+    if any(h and _has_word(h, BRAND_HINTS) for h in hnorm):
+        return True
+    for name, vals in zip(head, cols):
+        nums = sum(1 for v in vals if _is_number(v))
+        if name and nums >= 2 and nums >= 0.8 * len(vals):
+            return True
+    return False
+
+
 def _guess_term_column(rows: list[list[str]]) -> tuple[int, int] | None:
     """No known keyword header: pick the column that looks most like search terms (mostly letters,
-    1-8 words, usually several). Lines before the table (report titles) are skipped.
-    Returns (header_row_index, column) or None."""
+    1-8 words, usually several). Report-title lines above a table's heading are skipped (_heading_under_titles);
+    without such a heading the first line is the header, as before. Returns (header_row_index, column) or None."""
     first = next((i for i, r in enumerate(rows[:40]) if len([c for c in r if c.strip()]) >= 2), 0)
+    if first and any(c.strip() for r in rows[:first] for c in r) and not _heading_under_titles(rows, first):
+        first = 0
     sample = [r for r in rows[first:first + 200] if any(c.strip() for c in r)]
     if len(sample) < 3:
         return None
@@ -355,6 +422,23 @@ def _mtime(path: Path) -> float:
 
 
 MAPPINGS_FILE = ".mappings.json"
+# What a saved column choice may set. Each entry in raw/.mappings.json also holds "sha256": the file's
+# fingerprint when the choice was saved.
+MAPPING_FIELDS = ("header_row", "term", "volume", "sfr", "type")
+
+
+def saved_mapping(entry, path: Path) -> dict | None:
+    """The column choice saved for a file, only while the file is the one it was made for (its sha256 is the
+    same as when the choice was saved). A changed or re-added file, or an entry without sha256, gets None:
+    the file is read automatically."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("sha256"), str):
+        return None
+    try:
+        if sha256_file(path) != entry["sha256"].strip().lower():
+            return None
+    except OSError:
+        return None
+    return {k: entry[k] for k in MAPPING_FIELDS if k in entry}
 
 
 def import_all(raw_dir: Path) -> tuple[list[MergedKeyword], set[str], list[dict]]:
@@ -366,6 +450,8 @@ def import_all(raw_dir: Path) -> tuple[list[MergedKeyword], set[str], list[dict]
         mappings = _json.loads(mpath.read_text(encoding="utf-8")) if mpath.exists() else {}
     except (OSError, ValueError):
         mappings = {}
+    if not isinstance(mappings, dict):
+        mappings = {}
     merged: dict[str, MergedKeyword] = {}
     brands: set[str] = set()
     info_by_file: dict[str, dict] = {}
@@ -376,14 +462,17 @@ def import_all(raw_dir: Path) -> tuple[list[MergedKeyword], set[str], list[dict]
     for path in sorted(files, key=lambda p: (_mtime(p), names[p])):
         name = names[path]
         hint = {"poe": "poe", "top_search_terms": "tst", "sqp": "sqp"}.get(path.parent.name.lower(), "other")
+        mapping = saved_mapping(mappings.get(name), path)
         try:
-            rel = str(path.relative_to(raw_dir)).replace("\\", "/")
-            rows, seen = parse_file(path, hint, mappings.get(rel))
+            rows, seen = parse_file(path, hint, mapping)
         except Exception as exc:  # a broken file must not stop the others
             info_by_file[name] = {"file": name, "rows": 0, "error": str(exc)}
             continue
         brands |= seen
         info_by_file[name] = {"file": name, "rows": len(rows), "type": rows[0].source if rows else hint}
+        if mapping is None and name in mappings:
+            info_by_file[name]["note"] = ("The columns you chose earlier were for a different copy of this file, "
+                                          "so the agent read it automatically.")
         # This file's extra numbers per keyword. Inside one file a search term can appear twice once normalised
         # ("stainless steel" and "stainless-steel"); rows are listed by importance, so the first row keeps its
         # numbers and the weekly count is the largest. Then the whole file replaces older files' numbers.

@@ -98,6 +98,28 @@ def words(text: str) -> list[str]:
     return _WORD_RE.findall(norm_text(text))
 
 
+def script_split(text: str) -> str:
+    """A space where Latin letters or digits meet Japanese or Chinese ones: 'LEDデスクライト' -> 'LED デスクライト'."""
+    out: list[str] = []
+    prev = None
+    for ch in nfkc(text):
+        cur = (ord(ch) > 0x2E80) if ch.isalnum() else None
+        if cur is not None and prev is not None and cur != prev:
+            out.append(" ")
+        out.append(ch)
+        prev = cur
+    return "".join(out)
+
+
+def has_words(text: str, need: set[str]) -> set[str]:
+    """The needed words found in the text. Japanese and Chinese don't put spaces between words, so a Japanese or
+    Chinese word is also found inside a longer run, and a Latin word glued to one counts too: 'LEDデスクライト
+    5段階調光' has 'led', 'デスクライト' and '調光'."""
+    have = set(words(script_split(text)))
+    flat = norm_text(text)
+    return {w for w in need if w in have or (any(ord(ch) > 0x2E80 for ch in w) and norm_text(w) in flat)}
+
+
 def stopwords(lang: str) -> set[str]:
     return STOPWORDS.get((lang or "en").lower()[:2], STOPWORDS["en"])
 

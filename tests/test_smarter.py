@@ -1,8 +1,11 @@
 """Stage 1 'smarter keywords': misleading-keyword guard, pins and blocks, second opinion, quality alarms,
 column mapping for odd files, and names a product works with not being treated as other brands."""
 
+import json
+
 from conftest import CARD
 
+from amazon_agent.fsutil import sha256_file
 from amazon_agent.keywords import brain, quality
 from amazon_agent.keywords.attributes import conflict
 from amazon_agent.keywords.importers import import_all, inspect_file
@@ -130,8 +133,14 @@ def test_column_mapping_for_a_file_the_importer_cant_read(tmp_path):
     f.write_text("Report for week 46\nA,B,C\nx,insulated water bottle,1200\ny,steel water bottle,800\n", encoding="utf-8")
     info = inspect_file(f, {"header_row": 1, "term": 1, "volume": 2})
     assert info["sample_terms"][:1] == ["insulated water bottle"]
+    # [W-3] an entry without the file's sha256 is ignored (the file is read automatically) ...
     (raw / ".mappings.json").write_text('{"other/odd.csv": {"header_row": 1, "term": 1, "volume": 2, "sfr": null}}',
                                         encoding="utf-8")
+    merged, _, _ = import_all(raw)
+    assert all(m.volume != 1200 for m in merged)
+    # ... and applied when its sha256 matches the file's bytes
+    mapping = {"header_row": 1, "term": 1, "volume": 2, "sfr": None, "sha256": sha256_file(f)}
+    (raw / ".mappings.json").write_text(json.dumps({"other/odd.csv": mapping}), encoding="utf-8")
     merged, _, _ = import_all(raw)
     by = {m.norm: m for m in merged}
     assert by["insulated water bottle"].volume == 1200
@@ -156,7 +165,7 @@ def test_file_check_and_mapping_through_the_ui(ui):  # noqa: F811
 def test_keyword_explorer_pin_block_and_rescore(ui):  # noqa: F811
     slug = _ready_product(ui)
     d = js(call(ui, f"/api/products/{slug}/keywords"))
-    assert d["keywords"] and {"norm", "label", "used", "pinned", "blocked"} <= set(d["keywords"][0])
+    assert d["keywords"] and {"norm", "label", "used", "pinned", "pin_refused", "blocked"} <= set(d["keywords"][0])
     target = next(k for k in d["keywords"] if k["used"])
     r = js(call(ui, f"/api/products/{slug}/keywords/choice", "POST", {"norm": target["norm"], "action": "block"}))
     assert r["choices"]["block"] == [target["norm"]]

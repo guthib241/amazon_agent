@@ -13,6 +13,7 @@ Security:
 
 from __future__ import annotations
 
+import errno
 import gc
 import json
 import os
@@ -32,14 +33,14 @@ from urllib.parse import parse_qs, urlparse
 
 from .. import __version__, activity, ai_tasks, config, keystore, sandbox
 from ..config import ConfigError, HARD_CEILING_USD, Settings, load_settings, model_choices, save_ui_settings
-from ..fsutil import atomic_write_bytes, atomic_write_json, atomic_write_text, read_csv_dicts, read_json
+from ..fsutil import atomic_write_bytes, atomic_write_json, atomic_write_text, read_csv_dicts, read_json, sha256_file
 from ..keywords.importers import SUPPORTED, raw_files
-from ..ledger import BudgetExceeded, Ledger
+from ..ledger import RESTORE_SUFFIX, BudgetExceeded, DamagedCopy, Ledger
 from ..inbox import InboxBusy, read_inbox
 from ..inbox import resolve as watch_resolve
 from ..inbox import scan as watch_scan
 from ..listing.approve import (ApprovalError, METRICS_HEADER, add_metrics, approve_variant, check_draft_names,
-                               export_approved, mark_published, parse_business_report)
+                               export_approved, is_draft_version, mark_published, parse_business_report)
 from ..llm import LLM, LLMError, LLMFatalError, LLMTemporaryError, LLMUnavailable
 from ..llm.schema import STR, obj
 from ..logs import get_logger
@@ -47,7 +48,7 @@ from ..pipeline import STEP_NAMES, estimate_run_cost, last_known_state, latest_v
 from ..product.card import FIELD_HELP, LIST_FIELDS, TEXT_FIELDS, facts_hash, load_card, missing_fields, normalise, \
     save_card, slugify, writer_facts
 from ..product.intake import unique_slug
-from ..stores import LANGUAGE_NAMES, STORES, rules_for
+from ..stores import LANGUAGE_NAMES, STORES, UnknownStore, find_store, rules_for
 
 log = get_logger("ui")
 STATIC = Path(__file__).resolve().parent / "static"
@@ -60,6 +61,10 @@ STEP_LABELS = {"card": "Card", "seeds": "Seeds", "files": "Files", "import": "Re
                "score": "Score", "plan": "Groups", "write": "Write", "review": "Review", "approval": "Approve"}
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                  ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+BACKUP_SKIP_TOP = {"cache", "backups", "logs"}     # saved AI answers (asked again if needed), backups, logs
+MAPPING_FIELDS = ("header_row", "term", "volume", "sfr", "type")
+NO_STORE = ("Choose the Amazon store for this product on its Card tab first (the agent doesn't know the one "
+            "saved there).")
 
 
 # Every job the AI model can do, with the model tier it uses (see ai_tasks.py).
@@ -174,6 +179,28 @@ def _remove_quietly(path: Path) -> None:
             time.sleep(0.2 * (attempt + 1))
 
 
+# errno values that mean the backup itself can't be written (not that one file couldn't be read)
+_DISK_FULL = {errno.ENOSPC, errno.EFBIG, getattr(errno, "EDQUOT", errno.ENOSPC)}
+
+
+def _restore_text(data_dir: Path, skipped: list[str]) -> str:
+    """RESTORE.txt inside every backup."""
+    text = (
+        "How to restore this backup\n\n"
+        "1. Close amazon_agent (close its window) and make sure no run is going.\n"
+        f"2. In the folder {Path(data_dir) / 'state'}, delete ledger.sqlite-wal and ledger.sqlite-shm if they are\n"
+        "   there. They belong to the progress database you are replacing; if they stay, they can undo the\n"
+        "   restore or damage the database. (If you forget, the agent removes them itself on its next start.)\n"
+        f"3. Unzip this file into your data folder ({data_dir}), replacing the files there.\n"
+        "4. Start amazon_agent again.\n\n"
+        "AI spending is never rolled back: spending made after this backup still counts toward your limits.\n"
+    )
+    if skipped:
+        text += "\nThese files couldn't be read when the backup was made, so they are not in it:\n" + \
+            "".join(f"- {name}\n" for name in skipped)
+    return text
+
+
 def _remove_old_checking_copies(folder: Path, older_than_s: float = 3600) -> None:
     """Business Report copies that a power cut or a failed delete left behind (an upload is checked in seconds)."""
     if not folder.is_dir():
@@ -208,6 +235,9 @@ class AgentUI:
         self.spapi_http = None                          # tests inject a fake Amazon
         self._stop = threading.Event()
         self.started_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        self._backup_lock = threading.Lock()            # one backup at a time
+        self._mappings_lock = threading.Lock()          # raw/.mappings.json is read, changed and saved whole
+        self._approve_lock = threading.Lock()           # one approval at a time, so a repeat is noticed
 
     # ------------------------------------------------------------ helpers
     def settings(self, **overrides) -> Settings:
@@ -237,6 +267,14 @@ class AgentUI:
             raise ApiError(404, f"No product called {slug}.")
         return s.products_dir / slug
 
+    @staticmethod
+    def store_rules(card: dict, s: Settings):
+        """The card's store limits; a blank or unknown store is a plain 400 that says what to do."""
+        try:
+            return rules_for(card["store"], s.store_overrides_path)
+        except UnknownStore as exc:
+            raise ApiError(400, NO_STORE, code="no_store") from exc
+
     # ------------------------------------------------------------ state
     def worker_alive(self) -> bool:
         return self.worker is not None and self.worker.poll() is None
@@ -247,8 +285,8 @@ class AgentUI:
         out = {"live": bool(live) or starting, "starting": starting, "run": live, "product": None, "step": None,
                "step_index": None, "inner": None, "product_index": None, "product_total": None}
         if not live:
-            last = self.ledger.last_run()
-            out["last_run"] = last
+            # the last run of the agent that ended (a test-bench run or one that stopped unexpectedly isn't one)
+            out["last_run"] = self.ledger.last_agent_run(finished_only=True)
             return out
         rows = [r for r in self.ledger.activity_tail(400) if r["run_id"] == live["id"]]
         for r in reversed(rows):
@@ -422,7 +460,6 @@ class AgentUI:
         def step_done(name: str) -> bool:
             return any(st["name"] == name and st["status"] == "done" for p in ok for st in p["steps"])
 
-        last = self.ledger.last_run()
         items = [
             ("key", "Add your Anthropic API key", bool(s.api_key), "#/settings"),
             ("product", "Add your first product", bool(ok), "#/new"),
@@ -431,7 +468,8 @@ class AgentUI:
              f"#/product/{ok[0]['slug']}/overview" if ok else "#/new"),
             ("files", "Add keyword files from Seller Central", step_done("files"),
              f"#/product/{ok[0]['slug']}/files" if ok else "#/new"),
-            ("run", "Run the agent once", bool(last and last.get("finished_at")), "#/"),
+            ("run", "Run the agent once", self.ledger.agent_has_run(),
+             f"#/product/{ok[0]['slug']}/overview" if ok else "#/new"),
             ("approve", "Approve a draft", step_done("approval") or any(p.get("ever_approved") for p in ok),
              f"#/product/{ok[0]['slug']}/drafts" if ok else "#/new"),
             ("published", "Paste it into Seller Central and mark it published",
@@ -510,7 +548,7 @@ class AgentUI:
         s = self.settings()
         pdir = self.product_dir(slug)
         card = load_card(pdir)
-        store = rules_for(card["store"], s.store_overrides_path)
+        store = self.store_rules(card, s)
         scored = read_json(pdir / "processed" / "keywords_scored.json", []) or []
         brands = read_json(pdir / "processed" / "brands.json", []) or []
         v = {"title": str(listing.get("title", "")).strip(),
@@ -557,7 +595,7 @@ class AgentUI:
                   "status": "ok" if v["report"]["ok"] else "needs_human"})
         data["variants"].append(v)
         card = load_card(pdir)
-        store = rules_for(card["store"], self.settings().store_overrides_path)
+        store = self.store_rules(card, self.settings())
         atomic_write_text(vdir / f"variant_{label}.txt", paste_ready(v, store, card["brand"], version))
         atomic_write_json(vdir / "variants.json", data)
         self.ledger.event("draft_edited", f"{version} {label} from {base_label}", slug)
@@ -758,6 +796,18 @@ class AgentUI:
                                                                   "files were added (auto mode)", product=slug)
             except ApiError as exc:
                 log.info("auto-run skipped: %s", exc.message)
+            except Exception as exc:        # a timer thread: a plain note, never a traceback
+                if self._stop.is_set() or _ledger_closed(exc):
+                    return
+                why = f"setting problem: {exc}" if isinstance(exc, ConfigError) else str(exc)
+                log.warning("auto-run couldn't start a run: %s", why)
+                try:
+                    activity.Activity(self.ledger, None).emit(
+                        "warn", "Couldn't start a run by itself after new keyword files were added",
+                        detail=why[:300] + (" Fix it in the .env file, then close the agent window and start the "
+                                            "agent again." if isinstance(exc, ConfigError) else ""), product=slug)
+                except Exception:
+                    pass
 
         self._auto_timer = threading.Timer(self.auto_run_delay_s, go)
         self._auto_timer.daemon = True
@@ -796,7 +846,14 @@ class AgentUI:
                                    | {"repairs": len(v.get("repairs", [])),
                                       "fixed_by": [r.get("model") for r in v.get("repairs", [])]}
                                    for v in data.get("variants", [])]}
-        store = rules_for(card["store"], s.store_overrides_path)
+        try:
+            store = rules_for(card["store"], s.store_overrides_path)
+        except UnknownStore:
+            store = None            # the page still opens, so the store can be fixed on the Card tab
+        try:
+            brand_analytics_api = bool(find_store(card["store"]).brand_analytics_api)
+        except UnknownStore:
+            brand_analytics_api = False
         return {
             "summary": summary,
             "card": card,
@@ -814,7 +871,11 @@ class AgentUI:
             "plan": read_json(pdir / "processed" / "keyword_plan.json", None),
             "drafts": drafts,
             "limits": {"title": store.title_max_chars, "backend": store.backend_max_bytes,
-                       "highlights": store.item_highlights_max_chars, "bullets": store.bullets_max},
+                       "highlights": store.item_highlights_max_chars, "bullets": store.bullets_max}
+            if store else {"title": None, "backend": None, "highlights": None, "bullets": None},
+            "store_problem": "" if store else NO_STORE,
+            # Amazon's API offers Search Query Performance for this store (W-2); False: "fetch from Amazon" can't work
+            "brand_analytics_api": brand_analytics_api,
             "versions": read_csv_dicts(pdir / "log" / "listing_versions.csv"),
             "metrics": read_csv_dicts(pdir / "log" / "metrics.csv"),
             "metrics_fields": METRICS_HEADER[2:],
@@ -840,7 +901,8 @@ class AgentUI:
                 "used": k["eligible"] and k["label"] in ("exact", "close"), "why": k["excluded_because"],
                 "volume": k.get("volume"), "sqp_volume": extra.get("sqp_volume"), "sfr": k.get("sfr"),
                 "sources": k.get("sources", []), "signals": k.get("signals", []), "opportunity": k.get("opportunity"),
-                "pinned": k.get("pinned", False), "blocked": k.get("blocked", False), "in_plan": k["term"] in in_title,
+                "pinned": k.get("pinned", False), "pin_refused": k.get("pin_refused", False),
+                "blocked": k.get("blocked", False), "in_plan": k["term"] in in_title,
                 "brand": k.get("brand_found", ""), "words": k.get("words"),
             })
         return {"keywords": rows, "choices": read_json(pdir / "keyword_choices.json", {}) or {},
@@ -850,14 +912,18 @@ class AgentUI:
     def keyword_choice(self, slug: str, body: dict) -> dict:
         """Pin (always consider, put in the title if it fits) or block a keyword. Rules still apply to pins."""
         pdir = self.product_dir(slug)
-        norm = str(body.get("norm", "")).strip()
-        action = body.get("action")
-        if not norm or action not in ("pin", "block", "clear"):
+        norm = _text_value(body, "norm").strip()
+        action = _text_value(body, "action")
+        if not norm or len(norm) > 200 or action not in ("pin", "block", "clear"):
             raise ApiError(400, "Bad request.")
         path = pdir / "keyword_choices.json"
-        ch = read_json(path, {}) or {}
-        pins = [n for n in ch.get("pin", []) if n != norm]
-        blocks = [n for n in ch.get("block", []) if n != norm]
+        try:
+            ch = read_json(path, {}) or {}
+        except (OSError, ValueError):
+            ch = {}
+        ch = ch if isinstance(ch, dict) else {}
+        pins = [n for n in (ch.get("pin") or []) if isinstance(n, str) and n != norm]
+        blocks = [n for n in (ch.get("block") or []) if isinstance(n, str) and n != norm]
         if action == "pin":
             if len(pins) >= 10:
                 raise ApiError(400, "You can pin up to 10 keywords. Unpin one first.")
@@ -873,62 +939,121 @@ class AgentUI:
         return {"ok": True, "choices": {"pin": pins, "block": blocks}}
 
     # ------------------------------------------------------------ file check
-    def _raw_path(self, slug: str, rel: str) -> Path:
+    def _raw_file(self, slug: str, rel: str) -> tuple[Path, str]:
+        """One of the product's keyword files (as the Files tab lists them), by its path inside raw/. Returns the
+        file and its path written the one way the importer writes it. Never a file outside raw/."""
         raw = (self.product_dir(slug) / "raw").resolve()
-        target = (raw / rel).resolve()
-        if raw not in target.parents or not target.is_file():
+        try:
+            target = (raw / rel).resolve() if rel else raw
+            listed = {p.resolve() for p in raw_files(raw)}
+        except (OSError, ValueError, RuntimeError) as exc:     # a NUL character, a link loop
+            raise ApiError(400, "File not found.") from exc
+        if raw not in target.parents or target not in listed:
             raise ApiError(400, "File not found.")
-        return target
+        return target, target.relative_to(raw).as_posix()
+
+    @staticmethod
+    def _read_mappings(mpath: Path) -> dict:
+        try:
+            data = read_json(mpath, {}) or {}
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    @staticmethod
+    def _mapping_for(entry, path: Path) -> dict | None:
+        """A saved column choice, only while the file is the one it was made for (same sha256 as then)."""
+        if not isinstance(entry, dict) or not isinstance(entry.get("sha256"), str):
+            return None
+        try:
+            if sha256_file(path) != entry["sha256"]:
+                return None
+        except OSError:
+            return None
+        return {k: entry[k] for k in MAPPING_FIELDS if k in entry}
 
     def file_inspect(self, slug: str, rel: str) -> dict:
         from ..keywords.importers import MAPPINGS_FILE, inspect_file
 
-        path = self._raw_path(slug, rel)
-        mappings = read_json(self.product_dir(slug) / "raw" / MAPPINGS_FILE, {}) or {}
+        path, rel = self._raw_file(slug, rel)
+        entry = self._read_mappings(self.product_dir(slug) / "raw" / MAPPINGS_FILE).get(rel)
+        mapping = self._mapping_for(entry, path)
+        problem = ""
+        if entry is not None and mapping is None:   # [W-3] chosen for a different copy of this file
+            problem = ("This file changed since you chose its columns, so the agent reads it automatically. "
+                       "Check the reading below and choose the columns again if it is wrong.")
         try:
-            info = inspect_file(path, mappings.get(rel))
+            info = inspect_file(path, mapping)
         except Exception as exc:
-            raise ApiError(400, f"Couldn't read this file: {exc}") from exc
-        return {**info, "path": rel, "mapping": mappings.get(rel)}
+            if mapping is None:
+                raise ApiError(400, f"Couldn't read this file: {exc}") from exc
+            # The saved choice doesn't fit the file: show the automatic reading, so "Use automatic" is reachable.
+            problem = "The columns you chose earlier don't fit this file. Choose again, or use automatic reading."
+            try:
+                info = inspect_file(path, None)
+            except Exception as exc2:
+                raise ApiError(400, f"Couldn't read this file: {exc2}") from exc2
+        return {**info, "path": rel, "mapping": mapping, "mapping_problem": problem}
 
     def file_mapping(self, slug: str, body: dict) -> dict:
         from ..keywords.importers import MAPPINGS_FILE, inspect_file
 
-        rel = str(body.get("path", ""))
-        path = self._raw_path(slug, rel)
+        path, rel = self._raw_file(slug, _text_value(body, "path"))
         m = body.get("mapping")
         mpath = self.product_dir(slug) / "raw" / MAPPINGS_FILE
-        mappings = read_json(mpath, {}) or {}
-        if m is None:
-            mappings.pop(rel, None)
-        else:
+        clean: dict | None = None
+        if m is not None:
             if not isinstance(m, dict):
-                raise ApiError(400, "Bad request.")
+                raise _bad_request("mapping")
             clean = {}
             for k in ("header_row", "term", "volume", "sfr"):
                 v = m.get(k)
                 if v in (None, "", -1):
                     clean[k] = None
-                elif isinstance(v, int) and 0 <= v < 500:
+                elif isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 500:
                     clean[k] = v
                 else:
                     raise ApiError(400, "Bad column choice.")
             if clean.get("term") is None:
                 raise ApiError(400, "Choose the column that holds the search terms.")
-            if m.get("type") in ("poe", "tst", "sqp", "other"):
-                clean["type"] = m["type"]
-            mappings[rel] = clean
-        atomic_write_json(mpath, mappings)
+            kind = m.get("type")
+            if isinstance(kind, str) and kind in ("poe", "tst", "sqp", "other"):
+                clean["type"] = kind
+            # Checked against the file before it is saved: a choice that can't be read is never kept.
+            try:
+                digest = sha256_file(path)
+                info = inspect_file(path, clean)
+            except Exception as exc:
+                raise ApiError(400, "These columns don't fit this file. Check the heading row number and the "
+                                    "columns, or use automatic reading.") from exc
+            width = len(info.get("columns") or [])
+            if any(clean[k] is not None and clean[k] >= width for k in ("term", "volume", "sfr")):
+                raise ApiError(400, "This file has no such column. Check the heading row number and the columns.")
+            if not info.get("rows"):
+                raise ApiError(400, "With these columns the agent finds no search terms in this file. Check the "
+                                    "keyword column and the heading row number.")
+        with self._mappings_lock:
+            mappings = self._read_mappings(mpath)
+            if clean is None:
+                mappings.pop(rel, None)
+            else:
+                mappings[rel] = {**clean, "sha256": digest}
+            atomic_write_json(mpath, mappings)
         self.ledger.event("file_mapping", rel, slug)
-        info = inspect_file(path, mappings.get(rel))
-        return {"ok": True, **info, "path": rel, "mapping": mappings.get(rel)}
+        if clean is None:
+            try:
+                info = inspect_file(path, None)
+            except Exception as exc:
+                raise ApiError(400, f"Couldn't read this file: {exc}") from exc
+        return {"ok": True, **info, "path": rel, "mapping": clean, "mapping_problem": ""}
 
     # ------------------------------------------------------------ versions and coverage
     def draft_versions(self, slug: str) -> dict:
         pdir = self.product_dir(slug)
         out = []
         ddir = pdir / "drafts"
-        for vdir in sorted([p for p in ddir.iterdir() if p.is_dir()] if ddir.exists() else []):
+        for vdir in sorted([p for p in ddir.iterdir() if p.is_dir() and is_draft_version(p.name)]
+                           if ddir.exists() else []):
             data = read_json(vdir / "variants.json", None)
             if not data:
                 continue
@@ -1016,8 +1141,15 @@ class AgentUI:
     def alerts(self) -> list[dict]:
         return self.ledger.activity_search("", limit=150, kinds=("error", "warn"))
 
-    def activity_find(self, q: str) -> list[dict]:
-        return list(reversed(self.ledger.activity_search(q[:100], limit=300)))
+    def activity_find(self, q: str, product: str = "", problems: str = "") -> list[dict]:
+        """Activity search (W-1): words, one product, problems only (warnings and errors). Every filter is
+        applied by the database before the 300-row limit, so older matches are never cut off by newer others."""
+        if problems not in ("", "0", "1"):
+            raise _bad_request("problems")
+        if product:
+            self.product_dir(product)
+        kinds = ("error", "warn") if problems == "1" else ()
+        return list(reversed(self.ledger.activity_search(q[:100], limit=300, kinds=kinds, product=product or None)))
 
     # ------------------------------------------------------------ health and backup
     def backups_dir(self) -> Path:
@@ -1048,24 +1180,48 @@ class AgentUI:
                 "" if gb >= 1 else "Free some space; the agent needs room for files and backups.")
         except OSError as exc:
             add("warn", "Disk space", f"Couldn't check: {exc}")
-        add("ok" if self.ledger.integrity_ok() else "err", "Progress database",
-            "No damage found" if self.ledger.integrity_ok() else "The progress database is damaged",
-            "" if self.ledger.integrity_ok() else "Restore the latest backup (see README, 'Backups').")
+        restore = "Restore the latest backup (see README, 'Backups')."
+        try:
+            db_ok = self.ledger.integrity_ok()
+        except sqlite3.DatabaseError:       # so damaged that the check itself can't run
+            db_ok = False
+        add("ok" if db_ok else "err", "Progress database",
+            "No damage found" if db_ok else "The progress database is damaged", "" if db_ok else restore)
         add("ok" if s.api_key else "warn", "API key", "Saved" if s.api_key else "Not added yet",
             "" if s.api_key else "Add it in Settings.")
-        left = s.budget_total_usd - self.ledger.committed_total()
-        add("ok" if left > 2 else "warn" if left > 0.5 else "err", "Spending",
-            f"${left:.2f} left of ${s.budget_total_usd:.2f}", "" if left > 2 else "Raise the limit in Settings (never above $100).")
+        try:
+            left = s.budget_total_usd - self.ledger.committed_total()
+            unreadable = self.ledger.spending_record_problem()
+            if unreadable:
+                add("err", "Spending", f"The spending record can't be read ({unreadable}), so no AI call is sent",
+                    "If another program (antivirus, OneDrive, a backup tool) holds it, this clears by itself. "
+                    "Otherwise see README, 'Backups'.")
+            else:
+                add("ok" if left > 2 else "warn" if left > 0.5 else "err", "Spending",
+                    f"${left:.2f} left of ${s.budget_total_usd:.2f}",
+                    "" if left > 2 else "Raise the limit in Settings (never above $100).")
+        except sqlite3.DatabaseError:
+            add("err", "Spending", "Couldn't read the spending from the damaged progress database", restore)
         sb = sandbox.status()
         add("ok" if sb["on"] else "warn", "Sandbox (this window)", "On" if sb["on"] else "Off in this window",
             "" if sb["on"] else "Start the app with Start amazon_agent.bat.")
-        last = self.ledger.last_run()
+        try:
+            last = self.ledger.last_agent_run()         # test-bench runs are not runs of the agent
+        except sqlite3.DatabaseError:
+            last = None
         if last:
-            words = {"ok": "finished", "running": "running now", "paused": "paused", "crashed": "stopped by a problem",
+            words = {"ok": "finished", "paused": "paused", "crashed": "stopped by a problem",
                      "interrupted": "interrupted (it continues next time)"}
-            add("ok" if last["status"] in ("ok", "running", "paused") else "warn", "Last run",
-                words.get(last["status"], last["status"]))
-            checks[-1]["ts"] = last.get("finished_at") or last["started_at"]
+            if last["status"] == "running":
+                # a run whose heartbeat stopped ended unexpectedly (closed window, power cut); it isn't working now
+                live = last["live"]
+                add("ok" if live else "warn", "Last run",
+                    "running now" if live else "stopped unexpectedly (it continues next time)")
+                checks[-1]["ts"] = last.get("heartbeat_at") or last["started_at"]
+            else:
+                add("ok" if last["status"] in ("ok", "paused") else "warn", "Last run",
+                    words.get(last["status"], last["status"]))
+                checks[-1]["ts"] = last.get("finished_at") or last["started_at"]
         backups = self.list_backups()
         if backups:
             age = (datetime.now().astimezone() - datetime.fromisoformat(backups[0]["created"])).days
@@ -1085,13 +1241,24 @@ class AgentUI:
         d = self.backups_dir()
         out = []
         for f in sorted(d.glob("backup_*.zip"), reverse=True) if d.exists() else []:
-            st = f.stat()
+            try:
+                st = f.stat()
+            except OSError:                 # removed meanwhile (an older backup pruned by a new one)
+                continue
             out.append({"name": f.name, "size": st.st_size,
                         "created": datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec="seconds")})
         return out
 
     def make_backup(self, keep: int = 5) -> dict:
         """Zip of your products, settings and progress (not the AI answer cache). Kept in data/backups."""
+        if not self._backup_lock.acquire(blocking=False):
+            raise ApiError(409, "A backup is being made right now. Wait a moment, then press Check again.")
+        try:
+            return self._make_backup(keep)
+        finally:
+            self._backup_lock.release()
+
+    def _make_backup(self, keep: int) -> dict:
         import zipfile
 
         s = self.settings()
@@ -1099,36 +1266,77 @@ class AgentUI:
         d.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         final = d / f"backup_{stamp}.zip"
-        tmp = d / f".backup_{stamp}.zip.tmp"
-        db = d / f".ledger_{stamp}.sqlite"
-        skip_top = {"cache", "backups", "logs"}
+        tag = secrets.token_hex(4)                  # temp names never shared with another backup
+        tmp = d / f".backup_{stamp}_{tag}.zip.tmp"
+        db = d / f".ledger_{stamp}_{tag}.sqlite"
+        skipped: list[str] = []
         try:
-            self.ledger.backup_to(db)
+            try:
+                self.ledger.backup_to(db)           # checked copy; a damaged ledger is never saved as a backup
+            except sqlite3.DatabaseError as exc:
+                log.warning("backup refused: %s", exc)
+                if isinstance(exc, DamagedCopy) or not self._ledger_ok():
+                    raise ApiError(409, "The progress database is damaged, so this backup wasn't made and your "
+                                        "earlier backups were kept. Restore the latest backup instead (see README, "
+                                        "'Backups').", code="damaged") from exc
+                raise self._backup_failed(exc) from exc
+            note = {"ledger_sha256": sha256_file(db), "backup": final.name,
+                    "made": datetime.now().astimezone().isoformat(timespec="seconds")}
             with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as z:
                 for root, dirs, files in os.walk(s.data_dir):
                     rel_root = Path(root).relative_to(s.data_dir)
-                    if rel_root.parts and rel_root.parts[0] in skip_top:
+                    if rel_root.parts and rel_root.parts[0] in BACKUP_SKIP_TOP:
                         dirs[:] = []
                         continue
                     for name in files:
-                        rel = rel_root / name
-                        if rel.as_posix().startswith("state/ledger.sqlite") or name.endswith(".tmp") or name == "STOP":
+                        rel = (rel_root / name).as_posix()
+                        # The ledger goes in as the checked copy below. Its spending record stays out: a restore
+                        # must never lower the AI spending the limits count. Lock files are held (and on Windows
+                        # locked against reading) while a run or a Downloads check is going.
+                        # RESTORE.txt left by unzipping an earlier backup: this backup gets its own (below).
+                        if rel.startswith("state/ledger.sqlite") or name.endswith((".tmp", ".lock")) or \
+                                name == "STOP" or rel == "RESTORE.txt":
                             continue
-                        z.write(Path(root) / name, rel.as_posix())
+                        try:
+                            z.write(Path(root) / name, rel)
+                        except OSError as exc:      # removed meanwhile, or held by another program
+                            if exc.errno in _DISK_FULL:
+                                raise               # the backup itself can't be written
+                            log.warning("backup: skipped %s: %s", rel, exc)
+                            skipped.append(rel)
                 z.write(db, "state/ledger.sqlite")
-                z.writestr("RESTORE.txt", "To restore: close amazon_agent, then unzip this file into your data "
-                                          f"folder ({s.data_dir}), replacing the files there.\n")
+                z.writestr("state/ledger.sqlite" + RESTORE_SUFFIX, json.dumps(note, indent=2) + "\n")
+                z.writestr("RESTORE.txt", _restore_text(s.data_dir, skipped))
+            with open(tmp, "rb+") as fh:            # on the disk before it gets its final name
+                os.fsync(fh.fileno())
             os.replace(tmp, final)
+        except OSError as exc:                      # disk full, or the backups folder is held or read-only
+            log.warning("backup failed: %s", exc)
+            raise self._backup_failed(exc) from exc
         finally:
-            for f in (tmp, db):
-                if f.exists():
-                    f.unlink()
+            for f in (tmp, db, db.with_name(db.name + "-journal")):
+                _remove_quietly(f)
         for old in self.list_backups()[keep:]:
-            (d / old["name"]).unlink()
+            _remove_quietly(d / old["name"])
         self.ledger.event("backup", final.name)
-        activity.Activity(self.ledger, None).info(f"Made a backup: {final.name}",
-                                                  detail=f"{final.stat().st_size // 1024} KB in {d}")
-        return {"ok": True, "name": final.name, "size": final.stat().st_size}
+        detail = f"{final.stat().st_size // 1024} KB in {d}"
+        if skipped:
+            detail += ". Left out because they couldn't be read: " + ", ".join(skipped[:10])
+        activity.Activity(self.ledger, None).info(f"Made a backup: {final.name}", detail=detail)
+        return {"ok": True, "name": final.name, "size": final.stat().st_size, "skipped": skipped}
+
+    def _ledger_ok(self) -> bool:
+        try:
+            return self.ledger.integrity_ok()
+        except sqlite3.DatabaseError:
+            return False
+
+    @staticmethod
+    def _backup_failed(exc: Exception) -> ApiError:
+        """Making the copy failed, but the progress database is fine: no restore advice."""
+        return ApiError(507, f"Couldn't make the backup ({exc}). Check that the disk has free space and that no other "
+                             "program holds the backups folder, then try again. Your earlier backups were kept.",
+                        code="backup_failed")
 
     def backup_path(self, name: str) -> Path:
         if not re.fullmatch(r"backup_\d{8}-\d{6}\.zip", name or ""):
@@ -1262,7 +1470,7 @@ class AgentUI:
         llm = self.llm(s)
         if not llm.available:
             raise ApiError(400, "Add your Anthropic API key in Settings, or type seed terms yourself.", code="no_key")
-        store = rules_for(card["store"], s.store_overrides_path)
+        store = self.store_rules(card, s)
         seeds = self._with_activity(slug, lambda: ai_tasks.propose_seeds(llm, writer_facts(card), store,
                                                                           card["language"], slug))
         atomic_write_json(pdir / "processed" / "seed_suggestions.json", {"facts_hash": facts_hash(card), "seeds": seeds})
@@ -1286,25 +1494,41 @@ class AgentUI:
         return {"ok": True, "path": f"{kind}/{name}"}
 
     def delete_file(self, slug: str, rel: str) -> dict:
-        pdir = self.product_dir(slug)
-        raw = (pdir / "raw").resolve()
-        target = (raw / rel).resolve()
-        if raw not in target.parents or not target.is_file():
-            raise ApiError(400, "File not found.")
-        target.unlink()
+        from ..keywords.importers import MAPPINGS_FILE
+
+        target, rel = self._raw_file(slug, rel)
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            pass
+        except PermissionError as exc:
+            raise ApiError(409, "Couldn't remove the file because another program has it open (for example "
+                                "Excel). Close it and try again.") from exc
+        # its column choice goes too, so a new file with the same name starts with automatic reading
+        mpath = self.product_dir(slug) / "raw" / MAPPINGS_FILE
+        with self._mappings_lock:
+            mappings = self._read_mappings(mpath)
+            if rel in mappings:
+                del mappings[rel]
+                atomic_write_json(mpath, mappings)
         self.ledger.event("file_removed", rel, slug)
         return {"ok": True}
 
     def approve(self, slug: str, body: dict) -> dict:
         pdir = self.product_dir(slug)
         label = _text_value(body, "label")
-        try:
-            out = approve_variant(pdir, slug, _text_value(body, "version"), label, self.ledger,
-                                  _text_value(body, "note"), approved_by="seller (UI)")
-        except ApprovalError as exc:
-            raise ApiError(400, str(exc)) from exc
-        activity.Activity(self.ledger, None).emit("step_done", f"You approved draft {label}",
-                                                  product=slug, step="approval")
+        log_path = pdir / "log" / "listing_versions.csv"
+        with self._approve_lock:
+            before = read_csv_dicts(log_path)
+            try:
+                out = approve_variant(pdir, slug, _text_value(body, "version"), label, self.ledger,
+                                      _text_value(body, "note"), approved_by="seller (UI)")
+            except ApprovalError as exc:
+                raise ApiError(400, str(exc)) from exc
+            changed = read_csv_dicts(log_path) != before
+        if changed:     # a repeated click on a draft already approved adds nothing to the feed either
+            activity.Activity(self.ledger, None).emit("step_done", f"You approved draft {label}",
+                                                      product=slug, step="approval")
         return {"ok": True, "file": str(out), "text": out.read_text(encoding="utf-8")}
 
     def published(self, slug: str, body: dict) -> dict:
@@ -1526,7 +1750,8 @@ def _make_handler(app: AgentUI):
                 if url.path == "/api/alerts":
                     return self._json(200, app.alerts())
                 if url.path == "/api/activity/search":
-                    return self._json(200, app.activity_find((q.get("q") or [""])[0]))
+                    return self._json(200, app.activity_find((q.get("q") or [""])[0], (q.get("product") or [""])[0],
+                                                             (q.get("problems") or [""])[0]))
                 if url.path == "/api/health":
                     return self._json(200, app.health())
                 m = re.fullmatch(r"/api/backup/([\w.\-]+)", url.path)
@@ -1565,9 +1790,13 @@ def _make_handler(app: AgentUI):
             self.wfile.write(body)
 
         def _file(self, path: Path, ctype: str):
-            size = path.stat().st_size
-            self._headers(200, ctype, {"Content-Disposition": f'attachment; filename="{path.name}"'}, length=size)
-            with open(path, "rb") as f:
+            try:
+                f = open(path, "rb")                 # opened first: a file removed meanwhile is a plain 404
+            except FileNotFoundError as exc:
+                raise ApiError(404, "Not found.") from exc
+            with f:
+                size = os.fstat(f.fileno()).st_size
+                self._headers(200, ctype, {"Content-Disposition": f'attachment; filename="{path.name}"'}, length=size)
                 while True:
                     chunk = f.read(256 * 1024)
                     if not chunk:

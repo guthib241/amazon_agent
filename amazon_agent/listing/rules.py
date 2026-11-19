@@ -261,6 +261,16 @@ def check_listing(listing: dict, card: dict, store: StoreRules, other_brands: li
         for b in [brand] + ctx["other_brands"]:
             if b and contains_phrase(backend, b):
                 rep.add("error", "backend", "brand_in_backend", f"brand names are not allowed in search terms: '{b}'")
+        # Names from works_with ('Samsung Galaxy S24') are other companies' brands and models: fine in the title or
+        # bullets as compatibility, never in search terms. Same words as the backend packer leaves out, so a backend
+        # typed in the draft editor gets the same check. (Imported here: the keyword brain imports this module.)
+        from ..keywords.brain import compatible_name_words
+
+        typed = set(words(backend))
+        for w in sorted(compatible_name_words(card) & typed):
+            rep.add("error", "backend", "brand_in_backend",
+                    f"'{w}' is part of a name under works_with (another company's brand or model); "
+                    "it can't go in search terms")
         for a in find_asins(backend):
             rep.add("error", "backend", "asin", f"ASIN in search terms: {a}")
         for p in _phrase_hits(backend, PROMO_PHRASES) + _phrase_hits(backend, SUBJECTIVE_WORDS):

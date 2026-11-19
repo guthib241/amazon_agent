@@ -90,7 +90,15 @@
     return hr < 5 ? "Working late" : hr < 12 ? "Good morning" : hr < 18 ? "Good afternoon" : "Good evening";
   }
   const localDay = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
-  const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+  const plural = (n, w, many = w + "s") => `${n} ${n === 1 ? w : many}`;
+  // Chart values: enough decimals to tell small amounts apart ($0.015, $0.0021), where money() would round them.
+  const moneyFine = v => {
+    v = Number(v || 0);
+    if (!(v > 0) || v >= 1) return money(v);
+    return "$" + v.toFixed(Math.min(6, Math.max(2, 1 - Math.floor(Math.log10(v)))));
+  };
+  // A date as YYYY-MM-DD, or null. Also takes the compact 20261110 form (Python accepts it for --date).
+  const isoDay = s => { const m = /^(\d{4})-?(\d{2})-?(\d{2})$/.exec(String(s || "").trim()); return m ? `${m[1]}-${m[2]}-${m[3]}` : null; };
 
   // ------------------------------------------------------------------ saved preferences (this browser only)
   const store = {
@@ -116,6 +124,8 @@
     "Opportunity": "How easy a search looks to win: lower when the top 3 products take most clicks, higher when searches are growing.",
   };
   // The explanation is shown on the page body (not inside the table), so scroll areas never cut it off.
+  // The tip is a <button>: in a <label> that wraps its control, give the label for="<control id>", or the
+  // button (when it comes first) becomes the label's control.
   let openTip = null;
   const closeTips = () => { if (openTip) { openTip.pop.remove(); openTip.btn.setAttribute("aria-expanded", "false"); openTip = null; } };
   function tip(term) {
@@ -160,8 +170,12 @@
     const step = [1, 2, 5, 10].map(m => m * p).find(st => st >= raw * 0.9999);
     return { max: Math.ceil(maxV / step - 1e-9) * step, step };
   }
+  // Decimals an axis needs to show its step exactly (0.25 → 2, 0.005 → 3, 50 → 0), so no two ticks read the same.
+  const stepDecimals = step => { for (let d = 0; d < 8; d++) { const x = step * 10 ** d; if (Math.abs(x - Math.round(x)) < 1e-6) return d; } return 8; };
   const compactNum = n => Math.abs(n) >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : Math.abs(n) >= 1e4 ? `${Math.round(n / 1e3)}K` : (+n.toFixed(2)).toLocaleString();
+  const moneyTick = (v, dec) => "$" + v.toFixed(Math.max(2, dec));
   const dayLabel = iso => new Date(iso + "T12:00:00").toLocaleDateString([], { day: "numeric", month: "short" });
+  const dayTime = d => /^\d{4}-\d{2}-\d{2}$/.test(d || "") ? new Date(d + "T12:00:00").getTime() : NaN;
   function chartTip(wrap) {
     const t = h("div", { class: "chart-tip", hidden: true });
     wrap.append(t);
@@ -190,27 +204,32 @@
     requestAnimationFrame(go);
   }
   // Line chart over dates. points: [{day:"2026-11-20", y:number}], markers: [{day, label}]
-  function lineChart({ points, fmt = compactNum, markers = [], label, height = 170 }) {
-    const pts = points.filter(p => p.y !== null && !Number.isNaN(p.y)).sort((a, b) => a.day < b.day ? -1 : 1);
+  // tick(v, decimals) labels the axis; by default fmt, with the decimals the step needs when it is below 1.
+  function lineChart({ points, fmt = compactNum, tick = null, markers = [], label, height = 170 }) {
+    // A day that isn't YYYY-MM-DD would turn every x position into NaN: leave such points and markers out.
+    const pts = points.filter(p => Number.isFinite(p.y) && Number.isFinite(dayTime(p.day))).sort((a, b) => a.day < b.day ? -1 : 1);
+    const marks = markers.filter(m => Number.isFinite(dayTime(m.day)));
+    const tickFmt = tick || ((v, dec) => dec ? v.toFixed(dec) : fmt(v));
     const wrap = h("div", { class: "chart" });
     if (!pts.length) { wrap.append(h("p", { class: "empty", text: "No numbers yet." })); return wrap; }
     const tipBox = chartTip(wrap);
     let idx = pts.length - 1;
     responsive(wrap, W => {
       const H = height, L = 44, R = 12, T = 22, B = 24;
-      const t = d => new Date(d + "T12:00:00").getTime();
-      const days = [...pts.map(p => p.day), ...markers.map(m => m.day)];
+      const t = dayTime;
+      const days = [...pts.map(p => p.day), ...marks.map(m => m.day)];
       let x0 = Math.min(...days.map(t)), x1 = Math.max(...days.map(t));
       if (x0 === x1) { x0 -= 3.5 * 864e5; x1 += 3.5 * 864e5; }
       const sc = niceScale(Math.max(...pts.map(p => p.y)));
+      const dec = stepDecimals(sc.step);
       const X = d => L + (W - L - R) * (t(d) - x0) / (x1 - x0), Y = v => T + (H - T - B) * (1 - v / sc.max);
       const svg = sv("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: "img", "aria-label": label, tabindex: "0", class: "chart-svg" });
       for (let v = 0; v <= sc.max + 1e-9; v += sc.step) {
         const y = Y(v);
         svg.append(sv("line", { x1: L, x2: W - R, y1: y, y2: y, class: "grid" }),
-          sv("text", { x: L - 8, y: y + 4, "text-anchor": "end", class: "axis" }, fmt(v)));
+          sv("text", { x: L - 8, y: y + 4, "text-anchor": "end", class: "axis" }, tickFmt(v, dec)));
       }
-      for (const m of markers) {
+      for (const m of marks) {
         const x = X(m.day);
         svg.append(sv("line", { x1: x, x2: x, y1: T - 6, y2: H - B, class: "marker" }),
           sv("text", { x: x + (x > W - 110 ? -4 : 4), y: T - 10, "text-anchor": x > W - 110 ? "end" : "start", class: "axis" }, m.label));
@@ -250,7 +269,7 @@
     return wrap;
   }
   // Column chart: bars [{label, value, detail}], optional reference line {value, label}
-  function columnChart({ bars, fmt = money, ref = null, label, height = 180 }) {
+  function columnChart({ bars, fmt = moneyFine, tick = moneyTick, ref = null, label, height = 180 }) {
     const wrap = h("div", { class: "chart" });
     const tipBox = chartTip(wrap);
     const maxV = Math.max(0, ...bars.map(b => b.value));
@@ -258,13 +277,14 @@
     responsive(wrap, W => {
       const H = height, L = 52, R = 12, T = 18, B = 24;
       const sc = niceScale(Math.max(maxV, refIn ? ref.value : 0) || 0.01);
+      const dec = stepDecimals(sc.step);
       const Y = v => T + (H - T - B) * (1 - v / sc.max);
       const band = (W - L - R) / Math.max(1, bars.length), bw = Math.max(2, Math.min(24, band - 2));
       const svg = sv("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: "img", "aria-label": label, class: "chart-svg" });
       for (let v = 0; v <= sc.max + 1e-9; v += sc.step) {
         const y = Y(v);
         svg.append(sv("line", { x1: L, x2: W - R, y1: y, y2: y, class: "grid" }),
-          sv("text", { x: L - 8, y: y + 4, "text-anchor": "end", class: "axis" }, fmt(v)));
+          sv("text", { x: L - 8, y: y + 4, "text-anchor": "end", class: "axis" }, tick(v, dec)));
       }
       bars.forEach((b, i) => {
         const cx = L + band * i + band / 2, x = cx - bw / 2, y = Y(b.value), base = Y(0), hgt = base - y;
@@ -889,17 +909,26 @@
     const markDirty = e => { if (e.target.type !== "file") body.dataset.dirty = "1"; };
     body.addEventListener("input", markDirty);
     body.addEventListener("change", markDirty);
+    // Live updates can start a reload while another is still loading: only the newest one draws, and a tab that
+    // loads more by itself (Keywords) checks current() after its await, so it never adds a second copy.
+    let loads = 0, drawn = 0;
+    const showTab = () => {
+      const mine = ++drawn;
+      const current = () => mine === drawn && gen === S.gen;
+      (tabsFn[tab] || tabOverview)(body, d, slug, reload, current);
+    };
     const reload = async () => {
+      const mine = ++loads;
       let nd;
       try { nd = await api(`/api/products/${encodeURIComponent(slug)}`); }
-      catch (e) { if (gen === S.gen) toast(e.message, true); return; }
-      if (gen !== S.gen) return;
+      catch (e) { if (gen === S.gen && mine === loads) toast(e.message, true); return; }
+      if (gen !== S.gen || mine !== loads) return;   // left the page, or a newer reload is on its way
       d = nd; delete body.dataset.dirty; note.hidden = true;
       body.replaceChildren();
-      (tabsFn[tab] || tabOverview)(body, d, slug, reload);
+      showTab();
     };
     note.append(h("button", { class: "btn small", onclick: e => busy(e.currentTarget, "Loading…", reload) }, "Refresh"));
-    (tabsFn[tab] || tabOverview)(body, d, slug, reload);
+    showTab();
     S.live = () => {
       drawTracker();
       const now = sig();
@@ -1005,24 +1034,36 @@
         h("thead", {}, h("tr", {}, ["File", "Type", "Size", "Added", ""].map(t => h("th", { text: t })))),
         h("tbody", {}, d.files.map(f => h("tr", {}, h("td", { text: f.name }), h("td", { class: "muted", text: d.file_kinds[f.kind] || f.kind }),
           h("td", { class: "muted num", text: `${Math.max(1, Math.round(f.size / 1024))} KB` }), h("td", { class: "muted", text: f.modified.replace("T", " ") }),
-          h("td", { style: "text-align:right;white-space:nowrap" }, h("button", { class: "btn small ghost", onclick: () => fileCheck(slug, f, reload) }, "Check"),
+          h("td", { style: "text-align:right;white-space:nowrap" }, h("button", { class: "btn small ghost",
+            onclick: e => busy(e.currentTarget, "Reading…", () => fileCheck(slug, f, reload)) }, "Check"),
             h("button", { class: "btn small ghost danger", onclick: () => modal("Remove this file?",
             h("p", { class: "muted", text: `${f.name} is removed from this product. Keywords from it drop out on the next run.` }),
             [{ text: "Cancel" }, { text: "Remove", cls: "primary", busy: "Removing…", run: async close => { await post(`/api/products/${slug}/files/delete`, { path: f.path }); close(); toast("Removed"); reload(); } }]) }, "Remove")))))),
         h("p", { class: "faint small", style: "margin:10px 0 0", text: "Press Check to see what the agent reads from a file, and pick the columns yourself if it guessed wrong." })) : null,
       S.state.amazon.connected ? h("div", { class: "panel" }, h("h3", { text: "Get it from Amazon" }),
-        h("p", { class: "muted", text: d.card.asin ? "Fetch last week's Search Query Performance for your ASIN now (it also happens weekly by itself)." : "Add your ASIN on the Product card tab to fetch Search Query Performance from Amazon." }),
-        d.card.asin ? h("button", { class: "btn", onclick: e => busy(e.currentTarget, "Asking Amazon…", async () => {
-          try { const r = await post(`/api/products/${slug}/sqp/fetch`); toast(`Got ${r.rows} searches from Amazon`); reload(); } catch (err) { toast(err.message, true); } }) }, "Get Search Query Performance") : null) : null,
+        d.store_problem || !d.card.store
+          // blank or unknown store: brand_analytics_api is false then too, but the fix is the store, not a download
+          ? [h("p", { class: "muted", text: d.card.store
+              ? `"${d.card.store}" isn't an Amazon store the agent knows, so it can't ask Amazon for this product. Fix the store on the product card first.`
+              : "Choose this product's Amazon store on the product card first, so the agent knows which store to ask." }),
+            h("a", { class: "btn", href: `#/product/${slug}/card` }, "Edit the product card")]
+          : d.brand_analytics_api === false
+          // Amazon's API has no Brand Analytics reports for this store: asking would only fail.
+          ? h("p", { class: "muted", text: `Amazon doesn't offer Search Query Performance for ${d.card.store} through its connection for apps, so the agent can't fetch it here. If Seller Central lets you download the report, add the file above.` })
+          : [h("p", { class: "muted", text: d.card.asin ? "Fetch last week's Search Query Performance for your ASIN now (it also happens weekly by itself)." : "Add your ASIN on the Product card tab to fetch Search Query Performance from Amazon." }),
+            d.card.asin ? h("button", { class: "btn", onclick: e => busy(e.currentTarget, "Asking Amazon…", async () => {
+              try { const r = await post(`/api/products/${slug}/sqp/fetch`); toast(`Got ${r.rows} searches from Amazon`); reload(); } catch (err) { toast(err.message, true); } }) }, "Get Search Query Performance") : null]) : null,
       businessReportPanel(slug, reload),
       h("div", { class: "panel" }, h("h3", { text: "What to download" }),
         d.checklist ? h("div", { class: "checklist", text: d.checklist }) : h("p", { class: "muted", text: "Save your seed search terms on the Overview tab and run the agent. It then writes a step-by-step download list here." })));
   }
 
   async function fileCheck(slug, f, reload) {
+    const gen = S.gen;
     let info;
     try { info = await api(`/api/products/${slug}/inspect?path=${encodeURIComponent(f.path)}`); }
-    catch (e) { toast(e.message, true); return; }
+    catch (e) { if (gen === S.gen) toast(e.message, true); return; }
+    if (gen !== S.gen) return;   // the seller went to another page while the file was read
     const box = h("div", { class: "file-check" });
     const pick = { header_row: null, term: 0, volume: null, sfr: null };
     const colSelect = (key, allowNone) => {
@@ -1040,6 +1081,7 @@
         placeholder: "None (plain list)", style: "width:150px" });
       hdr.addEventListener("input", () => { pick.header_row = hdr.value ? Number(hdr.value) - 1 : null; });
       box.replaceChildren(
+        info.mapping_problem ? h("p", { class: "warn-text", text: info.mapping_problem }) : null,
         h("p", { class: det.guessed ? "warn-text" : "muted", text: det.guessed
           ? "The agent couldn't find a 'Search term' heading and guessed the keyword column. Check it below."
           : info.mapping ? "You chose these columns for this file." : `The agent reads ${info.rows.toLocaleString()} keywords from this file.` }),
@@ -1060,14 +1102,13 @@
             : h("p", { class: "warn-text", text: "No keywords found with these settings." })));
     };
     draw();
+    // busy: disabled while saving, so a double click can't send twice. An error shows inside this dialog.
     modal(`Check ${f.name}`, box, [
       { text: "Close" },
-      info.mapping ? { text: "Use automatic", run: async close => {
-        try { await post(`/api/products/${slug}/files/mapping`, { path: f.path, mapping: null }); close(); toast("Back to automatic reading"); reload(); }
-        catch (e) { toast(e.message, true); } } } : null,
-      { text: "Try these columns", cls: "primary", run: async () => {
-        try { info = await post(`/api/products/${slug}/files/mapping`, { path: f.path, mapping: pick }); draw(); toast("Saved. The next run reads the file this way."); }
-        catch (e) { toast(e.message, true); } } },
+      info.mapping ? { text: "Use automatic", busy: "Saving…", run: async close => {
+        await post(`/api/products/${slug}/files/mapping`, { path: f.path, mapping: null }); close(); toast("Back to automatic reading"); reload(); } } : null,
+      { text: "Try these columns", cls: "primary", busy: "Checking…", run: async () => {
+        info = await post(`/api/products/${slug}/files/mapping`, { path: f.path, mapping: pick }); draw(); toast("Saved. The next run reads the file this way."); } },
     ].filter(Boolean));
   }
 
@@ -1080,37 +1121,42 @@
         h("span", { class: "faint small", text: q.checked_at ? `Checked ${shortTime(q.checked_at)}` : "" })),
       h("ul", { class: "alarms" }, q.alarms.map(a => {
         const [cls, ic, word] = lv[a.level] || lv.info;
+        const text = String(a.text || "");
         return h("li", {}, h("span", { class: "st " + (cls || "idle") }, icon(ic)),
-          h("div", {}, h("b", { text: `${word}: ${a.text[0].toUpperCase()}${a.text.slice(1)}` }), h("div", { class: "muted small", text: a.fix || "" })));
+          h("div", {}, h("b", { text: `${word}: ${text.charAt(0).toUpperCase()}${text.slice(1)}` }), h("div", { class: "muted small", text: a.fix || "" })));
       })));
   }
 
   function businessReportPanel(slug, reload) {
     const day = h("input", { type: "date", value: localDay(), style: "width:170px" });
     const file = h("input", { type: "file", accept: ".csv,.xlsx,.tsv,.txt", hidden: true });
+    const choose = h("button", { class: "btn", onclick: () => file.click() }, icon("upload"), "Choose the report");
     file.addEventListener("change", async () => {
       const f = file.files[0]; if (!f) return;
-      if (f.size > MAX_UPLOAD) { toast(TOO_BIG, true); file.value = ""; return; }   // don't send it at all
-      try {
-        const r = await api(`/api/products/${slug}/business_report?date=${day.value}&name=${encodeURIComponent(f.name)}`, { body: f, raw: true, method: "POST" });
-        toast(`Saved: ${r.values.sessions ?? "?"} sessions, ${r.values.units_ordered ?? "?"} units`); reload();
-      } catch (e) { toast(e.message, true); }
       file.value = "";
+      if (f.size > MAX_UPLOAD) { toast(TOO_BIG, true); return; }   // don't send it at all
+      // The button is disabled while the report uploads, so a second one can't be sent on top.
+      await busy(choose, "Adding the report…", async () => {
+        try {
+          const r = await api(`/api/products/${slug}/business_report?date=${encodeURIComponent(day.value)}&name=${encodeURIComponent(f.name)}`, { body: f, raw: true, method: "POST" });
+          toast(`Saved: ${r.values.sessions ?? "?"} sessions, ${r.values.units_ordered ?? "?"} units`); reload();
+        } catch (e) { toast(e.message, true); }
+      });
     });
     return h("div", { class: "panel" }, h("h3", { text: "Add a Business Report" }),
       h("p", { class: "muted", text: "Seller Central > Reports > Business Reports > Detail Page Sales and Traffic by Child Item. Download it as CSV; the agent copies your sessions, units and conversion into History." }),
-      h("div", { class: "actions" }, h("span", {}, "Report period ends on"), day,
-        h("button", { class: "btn", onclick: () => file.click() }, icon("upload"), "Choose the report"), file));
+      h("div", { class: "actions" }, h("span", {}, "Report period ends on"), day, choose, file));
   }
 
   const FIT = { exact: ["ok", "Exact fit"], close: ["ok", "Close fit"], loose: ["warn", "Partial"], unrelated: ["", "Doesn't fit"],
     wrong_attribute: ["err", "Misleading"], unjudged: ["", "Not checked"] };
   const fitTag = l => FIT[l] || ["", l];
 
-  async function tabKeywords(body, d, slug) {
+  async function tabKeywords(body, d, slug, reload, current) {
     let data;
     try { data = await api(`/api/products/${encodeURIComponent(slug)}/keywords`); }
-    catch (e) { body.append(h("div", { class: "panel" }, h("p", { text: e.message }))); return; }
+    catch (e) { if (current()) body.append(h("div", { class: "panel" }, h("p", { text: e.message }))); return; }
+    if (!current()) return;   // the tab was drawn again (or the page left) while this loaded
     if (!data.keywords.length) {
       body.append(h("div", { class: "panel" }, h("p", { class: "empty", text: "No keywords yet. Add keyword files, then run the agent." })));
       return;
@@ -1155,17 +1201,21 @@
     const choose = async (k, action, btn) => {
       try {
         const r = await busy(btn, "…", () => post(`/api/products/${slug}/keywords/choice`, { norm: k.norm, action }));
+        if (!current()) return;   // saved; the tab was drawn again meanwhile and shows it
         choices = r.choices; markPending(); draw();
       } catch (e) { toast(e.message, true); }
     };
     const row = k => {
       const [c, t] = fitTag(k.label);
       const pinned = choices.pin.includes(k.norm), blocked = choices.block.includes(k.norm);
-      const changed = pinned !== !!k.pinned || blocked !== !!k.blocked;
+      // A pin a hard rule refused (other brand, misleading, ASIN, number not in the card) stays unused: say why.
+      const refused = pinned && !blocked && !!k.pin_refused;
+      const changed = (pinned !== !!k.pinned && !refused) || blocked !== !!k.blocked;
       const second = k.second && k.ai_label && k.second !== k.ai_label ? `First check said ${fitTag(k.ai_label)[1].toLowerCase()}, second said ${fitTag(k.second)[1].toLowerCase()}` : "";
       return h("tr", { class: blocked ? "dim" : null },
         h("td", {}, h("span", { text: k.term }),
-          pinned ? h("span", { class: "tag clay small-tag", text: changed ? "Pinned (next run)" : "Pinned" }) : null,
+          refused ? h("span", { class: "tag warn small-tag", title: k.why || null, text: "Pinned, but not allowed" })
+            : pinned ? h("span", { class: "tag clay small-tag", text: changed ? "Pinned (next run)" : "Pinned" }) : null,
           blocked ? h("span", { class: "tag small-tag", text: changed ? "Blocked (next run)" : "Blocked" }) : null,
           k.in_plan && !pinned ? h("span", { class: "tag small-tag", title: "Planned for the title", text: "Title plan" }) : null),
         h("td", {}, h("span", { class: "tag " + c, text: t, title: second || null }), second ? h("span", { class: "faint small", text: " 2nd look" }) : null),
@@ -1205,6 +1255,8 @@
     body.append(pending, h("div", { class: "panel" },
       h("div", { class: "panel-head" }, h("h3", { text: "Keyword explorer" }), count),
       h("p", { class: "muted small", text: "Pin a keyword to put it in every draft, or block one to keep it out. The agent's rules still apply to pins: no other brands, no facts your product card doesn't state." }),
+      (S.state.settings || {}).share_keyword_text === false ? h("p", { class: "warn-text small", text:
+        "Keyword text sharing is off (Settings), so pins aren't sent to the AI writer. \"Things to check\" lists the pins a draft leaves out; add them with Edit." }) : null,
       h("div", { class: "actions", style: "margin:0 0 12px" }, search),
       filterBox,
       h("div", { class: "table-scroll" }, h("table", { class: "rows kw" }, h("thead", {}, headRow), tbody)),
@@ -1274,9 +1326,10 @@
   function phonePreview(v, d) {
     const LIMIT = 80;
     const sep = /[\s,;:–-]+$/;
-    const cut = v.title.length <= LIMIT ? v.title : (/\s/.test(v.title[LIMIT]) ? v.title.slice(0, LIMIT)
-      : v.title.slice(0, LIMIT).replace(/[\s,;:–-]+\S*$/, "")).replace(sep, "");
-    const rest = v.title.slice(cut.length);
+    const title = v.title || "";
+    const cut = title.length <= LIMIT ? title : (/\s/.test(title[LIMIT]) ? title.slice(0, LIMIT)
+      : title.slice(0, LIMIT).replace(/[\s,;:–-]+\S*$/, "")).replace(sep, "");
+    const rest = title.slice(cut.length);
     const bullets = v.bullets || [];
     const screen = (label, ...kids) => h("figure", { class: "phone" }, h("figcaption", { class: "lbl", text: label }),
       h("div", { class: "phone-screen" }, kids));
@@ -1319,8 +1372,9 @@
             h("td", { text: r.term }),
             h("td", { class: "num muted", text: r.volume ? compactNum(r.volume) : r.sqp_volume ? `${compactNum(r.sqp_volume)}/wk` : "" }),
             g.variants.map(v => {
-              const c = v.cells[i], [cls, ic, word] = W[c.where];
-              return h("td", { title: c.missing.length ? `Missing: ${c.missing.join(", ")}` : null },
+              const c = v.cells[i] || { where: "missing", missing: [] }, [cls, ic, word] = W[c.where] || W.missing;
+              const miss = c.missing || [];
+              return h("td", { title: miss.length ? `Missing: ${miss.join(", ")}` : null },
                 h("span", { class: "cov " + cls }, icon(ic), word));
             }))),
             h("tr", { class: "sum" }, h("td", { text: "Found" }), h("td"),
@@ -1433,7 +1487,7 @@
       const lastAppr = [...data.approved].reverse().find(a => opts.some(o => o.key === `${a.draft_version}|${a.variant}`));
       let aKey = lastAppr ? `${lastAppr.draft_version}|${lastAppr.variant}` : opts[0].key;
       const latest = data.versions[data.versions.length - 1];
-      let bKey = `${latest.version}|${latest.variants[0].label}`;
+      let bKey = (opts.find(o => o.ver === latest) || opts[opts.length - 1]).key;
       if (bKey === aKey) bKey = (opts.find(o => o.key !== aKey) || opts[1]).key;
       const sel = (val, set) => {
         const el = h("select", { style: "width:auto" }, opts.map(o => h("option", { value: o.key, text: name(o) })));
@@ -1467,19 +1521,21 @@
 
   function resultsCharts(d) {
     const num = v => { const n = parseFloat(String(v ?? "").replace(/[^\d.\-]/g, "")); return Number.isFinite(n) ? n : null; };
-    const rows = d.metrics.filter(m => /^\d{4}-\d{2}-\d{2}$/.test(m.date || ""));
+    const rows = d.metrics.map(m => ({ ...m, date: isoDay(m.date) })).filter(m => m.date);
+    const pct = (v, dec) => `${dec === undefined ? +v.toFixed(v < 1 ? 2 : 1) : v.toFixed(dec)}%`;
     const series = [["sessions", "Sessions", compactNum], ["units_ordered", "Units ordered", compactNum],
-      ["conversion_pct", "Conversion", v => `${+v.toFixed(1)}%`]]
-      .map(([k, t, fmt]) => ({ t, fmt, pts: rows.map(m => ({ day: m.date, y: num(m[k]) })).filter(p => p.y !== null) }))
+      ["conversion_pct", "Conversion", v => pct(v), pct]]
+      .map(([k, t, fmt, tick]) => ({ k, t, fmt, tick, pts: rows.map(m => ({ day: m.date, y: num(m[k]) })).filter(p => p.y !== null) }))
       .filter(x => x.pts.length);
     if (!series.length) return null;
-    const markers = d.versions.filter(v => v.published_on).map(v => ({ day: v.published_on, label: `${v.draft_version} ${v.variant} live` }));
+    const markers = d.versions.map(v => ({ day: isoDay(v.published_on), label: `${v.draft_version} ${v.variant} live` })).filter(m => m.day);
     return h("div", { class: "panel" },
       h("div", { class: "panel-head" }, h("h3", { text: "Results over time" }),
         h("span", { class: "muted small", text: "Vertical lines: the day each version went live" })),
       h("div", { class: "multiples" }, series.map(sr => h("div", {}, h("div", { class: "lbl", text: sr.t }),
-        lineChart({ points: sr.pts, fmt: sr.fmt, markers, label: `${sr.t} over time` })))),
-      tableView(["Date", ...series.map(sr => sr.t)], rows.map(m => [m.date, m.sessions || "", m.units_ordered || "", m.conversion_pct || ""].slice(0, series.length + 1))));
+        lineChart({ points: sr.pts, fmt: sr.fmt, tick: sr.tick, markers, label: `${sr.t} over time` })))),
+      // One column per chart shown, so a missing series never shifts the next one's numbers under its heading.
+      tableView(["Date", ...series.map(sr => sr.t)], rows.map(m => [m.date, ...series.map(sr => m[sr.k] || "")])));
   }
 
   function tabHistory(body, d, slug, reload) {
@@ -1738,8 +1794,10 @@
     one();
   }
 
+  const SEARCH_LIMIT = 300;   // the most matches /api/activity/search returns (newest first)
   function pageActivity(root) {
     crumb({ text: "Activity" });
+    const gen = S.gen;
     const feedEl = h("div", { class: "feed" });
     const results = h("div", { class: "feed", hidden: true });
     const sel = h("select", { style: "width:auto", "aria-label": "Product" }, h("option", { value: "", text: "All products" }),
@@ -1750,21 +1808,29 @@
     let feed = new Feed(feedEl, { limit: 600 });
     S.feeds.add(feed);
     const liner = new Feed(h("div"), { limit: 1 });
+    let asked = 0;
+    // The server applies every filter (words, product, problems only) before its row limit, so nothing that
+    // matches is hidden behind newer rows of other kinds or products.
     const searchNow = async () => {
       const text = q.value.trim(), onlyProblems = problems.checked;
+      const mine = ++asked;
       if (!text && !onlyProblems) { results.hidden = true; info.hidden = true; feedEl.hidden = false; return; }
+      const params = new URLSearchParams({ q: text });
+      if (sel.value) params.set("product", sel.value);
+      if (onlyProblems) params.set("problems", "1");
       let rows;
-      try { rows = onlyProblems && !text ? await api("/api/alerts") : await api(`/api/activity/search?q=${encodeURIComponent(text)}`); }
-      catch (e) { toast(e.message, true); return; }
-      if (onlyProblems) rows = rows.filter(r => r.kind === "error" || r.kind === "warn");
-      if (sel.value) rows = rows.filter(r => r.product === sel.value);
-      rows.sort((a, b) => b.id - a.id);
+      try { rows = await api(`/api/activity/search?${params}`); }
+      catch (e) { if (gen === S.gen && mine === asked) toast(e.message, true); return; }
+      if (gen !== S.gen || mine !== asked) return;   // left the page, or a newer search is on its way
+      rows = [...rows].sort((a, b) => b.id - a.id);
       feedEl.hidden = true; results.hidden = false; info.hidden = false;
-      info.textContent = `${plural(rows.length, "match")}${rows.length >= 150 ? " (newest first; narrow the search to see older ones)" : ", newest first"}`;
+      info.textContent = `${plural(rows.length, "match", "matches")}${rows.length >= SEARCH_LIMIT ? " (newest first; narrow the search to see older ones)" : ", newest first"}`;
+      // line() names the product itself on rows outside a run when no product is chosen; add it to the others.
+      liner.product = sel.value || null;
       results.replaceChildren(...(rows.length ? rows.map(r => {
         const el = liner.line(r, false);
         el.querySelector(".when").textContent = shortTime(r.ts);
-        if (r.product && !sel.value) el.querySelector(".t").append(h("span", { class: "faint", text: ` (${r.product})` }));
+        if (r.product && r.run_id && !sel.value) el.querySelector(".t").firstChild.after(h("span", { class: "faint", text: ` (${r.product})` }));
         return el;
       }) : [h("p", { class: "empty", text: "Nothing found." })]));
     };
@@ -1795,10 +1861,12 @@
       head.replaceChildren(h("div", {}, h("h1", { text: "Agent" }), h("p", { text: status })),
         h("a", { class: "btn", href: "#/settings" }, "Change settings"));
     };
+    let draws = 0;
     const draw = async () => {
+      const mine = ++draws;
       let a;
-      try { a = await api("/api/agent"); } catch (e) { if (gen === S.gen) body.replaceChildren(h("p", { text: e.message })); return; }
-      if (gen !== S.gen) return;
+      try { a = await api("/api/agent"); } catch (e) { if (gen === S.gen && mine === draws) body.replaceChildren(h("p", { text: e.message })); return; }
+      if (gen !== S.gen || mine !== draws) return;   // left the page, or a newer redraw is on its way
       const auto = a.automation;
       body.replaceChildren(
         h("div", { class: "cols", style: "margin-top:0" },
@@ -1837,23 +1905,32 @@
     };
     drawHead(); await draw();
     if (gen !== S.gen) return;   // the seller went to another page meanwhile: leave its live updates alone
-    let lastCalls = S.state.budget.by_model.reduce((n, m) => n + m.calls, 0);
+    let lastCalls = S.state.budget.by_model.reduce((n, m) => n + m.calls, 0), lastLive = S.state.run.live;
     S.live = () => {
       drawHead();
       const calls = S.state.budget.by_model.reduce((n, m) => n + m.calls, 0);
-      if (calls !== lastCalls) { lastCalls = calls; draw(); }
+      // Also when a run starts or ends: the last AI call comes before the end, and the test bench panel and its
+      // button must follow the run (a repeat bench reuses saved answers and makes no calls at all).
+      if (calls !== lastCalls || S.state.run.live !== lastLive) { lastCalls = calls; lastLive = S.state.run.live; draw(); }
     };
   }
 
   function benchPanel() {
     const box = h("div", { class: "panel" }, h("div", { class: "panel-head" }, h("h3", {}, "Test bench", tip("Test bench"))));
+    const errLine = h("p", { class: "muted" });
+    // A score is null when the AI model answered none of those searches: say so instead of "null%".
+    const pct = x => x === null || x === undefined ? "not scored" : `${x}%`;
+    let timer = null;
     const draw = b => {
       const r = b.latest;
+      // While the bench runs, look again every few seconds, so the results show as soon as it finishes.
+      clearTimeout(timer);
+      if (b.running) timer = setTimeout(() => { if (box.isConnected) load(); }, 3000);
       const stat = (label, value, sub) => h("div", { class: "stat" }, h("div", { class: "stat-label", text: label }),
         h("div", { class: "stat-value", text: value }), sub ? h("div", { class: "faint small", text: sub }) : null);
       const run = h("button", { class: "btn" + (r ? "" : " primary"), disabled: b.running || S.state.run.live || !S.state.key.set ? true : null,
         onclick: e => busy(e.currentTarget, "Starting…", async () => {
-          try { await post("/api/bench/run"); toast("Test bench started. Results appear here in a few minutes."); setTimeout(load, 1500); }
+          try { await post("/api/bench/run"); toast("Test bench started. Results appear here in a few minutes."); await load(); }
           catch (err) { toast(err.message, true); } }) }, r ? "Run again" : "Run the test bench");
       box.replaceChildren(
         h("div", { class: "panel-head" }, h("h3", {}, "Test bench", tip("Test bench")),
@@ -1861,21 +1938,24 @@
         h("p", { class: "muted", text: `Checks how well the agent sorts ${b.searches} sample searches with known answers, using your real AI models.`
           + (b.estimate_usd !== null ? ` Costs under ${money(b.estimate_usd)}; repeat runs reuse saved answers and cost nothing.` : " Needs your API key.") }),
         r ? h("div", { class: "stats" },
-          stat("Sorted correctly", `${r.score}%`, `AI model alone: ${r.score_ai_alone}%`),
+          stat("Sorted correctly", pct(r.score), `AI model alone: ${pct(r.score_ai_alone)}`),
           stat("Wrongly used", String(r.wrongly_used), "searches that would mislead"),
           stat("Wrongly skipped", String(r.wrongly_skipped), "good searches left out"),
-          stat("Other brands found", `${r.brand_detection}%`)) : null,
-        r ? h("p", { class: "faint small", text: `Last run ${shortTime(r.finished_at)}, ${money(r.cost_usd)}, models: ${modelLabel(r.models.fast)}${r.models.main ? " + second opinion by " + modelLabel(r.models.main) : ""}.` }) : null,
-        r && r.products ? h("div", { class: "seeds" }, r.products.map(p => h("span", { class: "tag", text: `${p.product}: ${p.score}%` }))) : null,
-        r && r.mistakes.length ? h("details", {}, h("summary", { class: "small", text: `See the ${plural(r.mistakes.length, "mistake")}` }),
+          stat("Other brands found", pct(r.brand_detection))) : null,
+        r && r.not_answered ? h("details", {}, h("summary", { class: "small warn-text",
+            text: `Not answered by the AI model: ${r.not_answered} (left out of the score)` }),
+          h("p", { class: "muted small", text: (r.not_answered_searches || []).slice(0, 50).map(x => `${x.search} (${x.product})`).join(" · ") })) : null,
+        r ? h("p", { class: "faint small", text: `Last run ${shortTime(r.finished_at)}, ${money(r.cost_usd)}, models: ${modelLabel((r.models || {}).fast)}${(r.models || {}).main ? " + second opinion by " + modelLabel(r.models.main) : ""}.` }) : null,
+        r && r.products ? h("div", { class: "seeds" }, r.products.map(p => h("span", { class: "tag", text: `${p.product}: ${pct(p.score)}` + (p.not_answered ? `, ${p.not_answered} not answered` : "") }))) : null,
+        r && (r.mistakes || []).length ? h("details", {}, h("summary", { class: "small", text: `See the ${plural(r.mistakes.length, "mistake")}` }),
           h("table", { class: "rows" }, h("thead", {}, h("tr", {}, ["Search", "Should", "Agent", "AI said", "Why"].map(t => h("th", { text: t })))),
             h("tbody", {}, r.mistakes.map(m => h("tr", {}, h("td", { text: m.search }), h("td", { text: m.should }),
               h("td", {}, h("span", { class: "tag " + (m.did === "used" ? "err" : "warn"), text: m.did })),
               h("td", { class: "muted", text: (fitTag(m.ai_label)[1] || "") }), h("td", { class: "muted small", text: m.why || "" })))))) : null,
-        b.history.length > 1 ? h("p", { class: "faint small", text: "Earlier scores: " + b.history.slice(0, -1).slice(-6).map(x => `${x.score}%`).join(", ") }) : null,
+        (b.history || []).length > 1 ? h("p", { class: "faint small", text: "Earlier scores: " + b.history.slice(0, -1).slice(-6).map(x => pct(x.score)).join(", ") }) : null,
         h("div", { class: "actions" }, run));
     };
-    const load = () => api("/api/bench").then(draw).catch(e => box.append(h("p", { class: "muted", text: e.message })));
+    const load = () => api("/api/bench").then(draw).catch(e => { errLine.textContent = e.message; box.append(errLine); });
     load();
     return box;
   }
@@ -1904,7 +1984,7 @@
           h("li", {}, h("span", { text: p.product === "general" || p.product === "-" ? "Not tied to a product" : p.product === "test-bench" ? "Test bench"
             : ((S.state.products.find(x => x.slug === p.product) || {}).product_name || p.product) }),
             h("span", { class: "num", text: money(p.usd) })))) : null,
-        tableView(["Day", "Spent"], bars.filter(b => b.value > 0).map(b => [b.label, money(b.value)])));
+        tableView(["Day", "Spent"], bars.filter(b => b.value > 0).map(b => [b.label, moneyFine(b.value)])));
     }).catch(e => box.append(h("p", { class: "muted", text: e.message })));
     return box;
   }
@@ -1969,11 +2049,12 @@
         h("div", { class: "actions" },
           h("button", { class: "btn primary", onclick: e => busy(e.currentTarget, "Making a backup…", async () => {
             try { const r = await post("/api/backup"); toast(`Backup saved: ${r.name}`); draw(await api("/api/health")); } catch (err) { toast(err.message, true); } }) }, "Make a backup"),
-          h("button", { class: "btn ghost", onclick: async () => { try { draw(await api("/api/health")); toast("Checked"); } catch (err) { toast(err.message, true); } } }, "Check again")),
+          h("button", { class: "btn ghost", onclick: e => busy(e.currentTarget, "Checking…", async () => {
+            try { draw(await api("/api/health")); toast("Checked"); } catch (err) { toast(err.message, true); } }) }, "Check again")),
         hl.backups.length ? h("table", { class: "rows" }, h("tbody", {}, hl.backups.map(b => h("tr", {},
           h("td", { text: shortTime(b.created) }), h("td", { class: "num muted", text: `${Math.max(1, Math.round(b.size / 1024)).toLocaleString()} KB` }),
           h("td", { style: "text-align:right" }, h("a", { class: "btn small ghost", href: `/api/backup/${encodeURIComponent(b.name)}`, download: b.name }, "Download")))))) : null,
-        h("p", { class: "faint small", text: `To restore, close the agent and unzip a backup into ${S.state.data_dir}.` }));
+        h("p", { class: "faint small", text: `To restore: close the agent, delete state/ledger.sqlite-wal and state/ledger.sqlite-shm in ${S.state.data_dir} if they are there, then unzip a backup into that folder. Each backup has a RESTORE.txt with the steps (README, 'Backups').` }));
     };
     api("/api/health").then(draw).catch(e => box.append(h("p", { class: "muted", text: e.message })));
     return box;
@@ -2039,7 +2120,7 @@
     AUTO_KEYS.forEach(k => { autoBoxes[k] = h("input", { type: "checkbox", checked: cfg[k] ? true : null, onchange: syncMaster }); });
     master.addEventListener("change", () => { AUTO_KEYS.forEach(k => { autoBoxes[k].checked = master.checked; }); syncMaster(); });
     syncMaster();
-    const batchSel = h("select", {}, [["off", "Off"], ["overnight", "Overnight runs only"], ["always", "Always"]].map(([v, t]) =>
+    const batchSel = h("select", { id: "batch-mode" }, [["off", "Off"], ["overnight", "Overnight runs only"], ["always", "Always"]].map(([v, t]) =>
       h("option", { value: v, selected: cfg.batch_mode === v ? true : null, text: t })));
     const watchBox = h("input", { type: "checkbox", checked: cfg.watch_downloads ? true : null });
     const watchFolder = h("input", { type: "text", value: cfg.watch_folder || "", placeholder: cfg.watch_dir });
@@ -2083,7 +2164,7 @@
           h("a", { href: "#/agent", class: "small" }, "See what the agent does by itself")),
         h("p", { class: "faint small", style: "margin-top:12px", text: "Always waits for you: downloading files from Seller Central, naming proof for claims, and anything that changes your Amazon listing." })),
       h("div", { class: "panel" }, h("h2", { text: "Save money and time" }),
-        h("label", { class: "field" }, h("span", {}, "Half-price mode", tip("Half-price mode")), batchSel,
+        h("label", { class: "field", for: "batch-mode" }, h("span", {}, "Half-price mode", tip("Half-price mode")), batchSel,
           h("small", { text: "Anthropic charges half for requests that may wait. Answers can take minutes to hours, so 'Overnight runs only' is the usual choice." })),
         h("label", { class: "check" }, watchBox, h("span", {}, h("b", { text: "Pick up my Seller Central downloads" }),
           h("span", { class: "muted small", text: "Looks in the folder below for new keyword reports and adds them to the right product. Files it can't place wait on the Home page." }))),

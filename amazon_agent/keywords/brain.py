@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -12,7 +13,8 @@ from .. import activity, ai_tasks
 from ..fsutil import atomic_write_json, read_json
 from ..llm import LLM
 from ..product.card import facts_hash, normalise, number_facts_text, writer_facts
-from ..textutil import contains_phrase, find_asins, norm_text, stopwords, unsupported_numbers, utf8_len, words
+from ..textutil import (contains_phrase, find_asins, has_words, nfkc, norm_text, script_split, stopwords,
+                        unsupported_numbers, utf8_len, words)
 
 LABEL_SCORE = {"exact": 1.0, "close": 0.7, "loose": 0.35, "unrelated": 0.0, "wrong_attribute": 0.0}
 GENERIC_BRANDS = {"generic", "unbranded", "n a", "na", "none", "no brand", "-"}
@@ -25,8 +27,12 @@ class Stopped(Exception):
 
 
 # ---------------------------------------------------------------- brands
-def brand_list(card: dict, brands_seen: list[str], ai_brands: list[str]) -> list[str]:
-    """Other companies' brand names to keep out of the listing (own brand and not_a_brand removed)."""
+def brand_list(card: dict, brands_seen: list[str], ai_brands: list[str], *, keep_compatible: bool = False) -> list[str]:
+    """Other companies' brand names to keep out of the listing (own brand and not_a_brand removed).
+
+    By default a brand the card names under works_with ('Samsung' for a case that fits a 'Samsung Galaxy S24') is
+    left out of the list, because it may appear in keywords, the title and the bullets. keep_compatible=True keeps
+    it: that list is for the backend search terms, where Amazon allows no brand at all (not even 'compatible with')."""
     card = normalise(card)
     own = norm_text(card["brand"])
     skip = {norm_text(x) for x in card["not_a_brand"]} | GENERIC_BRANDS | {own}
@@ -34,7 +40,7 @@ def brand_list(card: dict, brands_seen: list[str], ai_brands: list[str]) -> list
     out = {}
     for b in list(brands_seen) + list(ai_brands) + card["competitor_brands"]:
         nb = norm_text(b)
-        if nb and nb not in skip and len(nb) >= 2 and not contains_phrase(allowed, b):
+        if nb and nb not in skip and len(nb) >= 2 and (keep_compatible or not contains_phrase(allowed, b)):
             out[nb] = b.strip()
     return sorted(out.values(), key=str.lower)
 
@@ -43,6 +49,56 @@ def compatible_text(card: dict) -> str:
     """Names the product really works with ('iPhone 16'): allowed in keywords and listing text."""
     c = normalise(card)
     return " ".join(c["works_with"])
+
+
+NOUNS_CAPITALISED = {"de"}   # languages that start every noun with a capital letter
+
+
+def compatible_name_words(card: dict) -> set[str]:
+    """Brand and model words in the names of things the product works with, as the seller typed them: words with a
+    capital letter ('Samsung', 'Galaxy', 'iPhone', 'LG') and model numbers ('S24', 'ps5', and '16' in 'iPhone 16').
+    They never go into the backend search terms, even when no download or AI model marked them as a brand.
+    Plain lower-case words ('bike bottle cages', 'car cup holders', 'pods' in 'Nespresso Original pods') are not
+    names, nor are the card's 'words that aren't brands'. Where capitals say nothing (German starts every noun with
+    one; scripts without capitals), a word counts as a name only if the card uses it nowhere else."""
+    c = normalise(card)
+    entries = [x for x in c["works_with"] if norm_text(x)]
+    if not entries:
+        return set()
+    sw = stopwords(c["language"])
+    not_brand = {w for x in c["not_a_brand"] for w in words(x)}
+    fields = [c["what_it_is"], c["category"], c["material"], c["size_or_capacity"]] + c["key_features"] \
+        + c["colour_or_variants"] + c["whats_in_the_box"] + c["who_it_is_for"] + c["used_for"] + c["used_where"] \
+        + c["season_or_occasion"]
+    other = " | ".join(norm_text(f) for f in fields if f)
+    for n in sorted((norm_text(x) for x in entries), key=len, reverse=True):   # 'for iPhone 16' -> 'for '
+        other = re.sub(r"(?<!\w)" + re.escape(n) + r"(?!\w)", " ", other)
+    elsewhere = set(words(other))
+    out: set[str] = set()
+    for entry in entries:
+        names, numbers = set(), set()
+        for chunk in re.sub(r"[-_/]+", " ", nfkc(entry)).split():   # the words as typed, capitals kept
+            letters = [ch for ch in chunk if ch.isalpha()]
+            upper = [ch for ch in letters if ch.isupper()]
+            has_digit = any(ch.isdigit() for ch in chunk)
+            for w in words(chunk):
+                if w in sw or w in not_brand:
+                    continue
+                if not letters:
+                    numbers.add(w)                       # '16' in 'iPhone 16': part of the name if the rest is
+                elif has_digit:
+                    if chunk[0].isalpha() or upper:      # 'S24', 'ps5', '3DS' (not '20oz' or '750ml')
+                        names.add(w)
+                elif not any(ch.islower() or ch.isupper() for ch in letters):
+                    if w not in elsewhere:               # a script without capitals
+                        names.add(w)
+                elif upper:
+                    title_case = upper == letters[:1]
+                    if not (title_case and c["language"][:2] in NOUNS_CAPITALISED) or w not in elsewhere:
+                        names.add(w)
+        if names:
+            out |= names | numbers
+    return out
 
 
 # ---------------------------------------------------------------- relevance
@@ -78,6 +134,11 @@ def run_relevance(*, llm: LLM | None, card: dict, keywords: list[dict], store_pa
         saved = {"facts_hash": fh, "mode": mode, "results": {}}
     results: dict = saved["results"]
     todo = [k for k in keywords if k["norm"] not in results]
+    # Keywords the model left out of an earlier answer. Asked with the same ids, the request would be identical and
+    # the saved answer (still without them) would come back from the disk cache, so they would never be judged.
+    # Numbering them from a new start makes it a new request that really reaches the model.
+    missed: dict = saved.setdefault("missed", {})
+    retry = max((int(missed.get(k["norm"], 0)) for k in todo), default=0)
     facts = writer_facts(card)
     lang = normalise(card)["language"]
     act = activity.current()
@@ -109,14 +170,18 @@ def run_relevance(*, llm: LLM | None, card: dict, keywords: list[dict], store_pa
         try:
             if should_stop():
                 raise Stopped("paused during relevance")
-            items = [{"id": i, "term": k["term"]} for i, k in enumerate(batch)]
+            base = 1000 * retry
+            items = [{"id": base + i, "term": k["term"]} for i, k in enumerate(batch)]
             answer = ai_tasks.judge_relevance(llm, facts, items, lang, product)
             by_id = {a["id"]: a for a in answer}
             with lock:
                 for i, k in enumerate(batch):
-                    a = by_id.get(i)
-                    if a is not None:   # missing answer: asked again on the next run
+                    a = by_id.get(base + i)
+                    if a is not None:
                         results[k["norm"]] = {"label": a["label"], "brand": a["brand"].strip(), "by": "ai"}
+                        missed.pop(k["norm"], None)
+                    else:   # missing answer: asked again on the next run, as a new request
+                        missed[k["norm"]] = retry + 1
                 atomic_write_json(store_path, saved)
                 done[0] += 1
                 act.info(f"Got answers for batch {done[0]} of {n_batches} ({len(batch)} keywords)",
@@ -152,8 +217,9 @@ def second_opinion(*, llm: LLM, card: dict, keywords: list[dict], results: dict,
     more careful answer wins. Saved, so each keyword is double-checked once per product card."""
     saved = read_json(store_path, None) or {}
     prelim = score_keywords(card, keywords, results, [])
-    todo = [k for k in prelim if k["eligible"] and k["label"] in ("exact", "close")
-            and "second" not in results.get(k["norm"], {})][:top_n]
+    # The top keywords first, then only the ones not checked yet: a re-run never pays to check lower ranks.
+    top = [k for k in prelim if k["eligible"] and k["label"] in ("exact", "close")][:top_n]
+    todo = [k for k in top if "second" not in results.get(k["norm"], {})]
     if not todo:
         return 0
     act = activity.current()
@@ -237,8 +303,9 @@ def score_keywords(card: dict, keywords: list[dict], relevance: dict, brands: li
         label = rel.get("label", "unjudged")
         reasons = []
         hard = []                      # Amazon rules: even a pin can't override these
-        misleading = conflict(k["term"], card) if label in ("exact", "close", "loose") else None
-        if misleading:
+        pinned, blocked = k["norm"] in pins, k["norm"] in blocks
+        misleading = conflict(k["term"], card) if label in ("exact", "close", "loose") or pinned else None
+        if misleading:                 # the plain-code guard is a hard rule: a pin can't make a search mislead
             label = "wrong_attribute"
         other_brand = next((b for b in brands if contains_phrase(k["term"], b)), "")
         if rel.get("brand") and norm_text(rel["brand"]) != norm_text(own) \
@@ -258,12 +325,14 @@ def score_keywords(card: dict, keywords: list[dict], relevance: dict, brands: li
         elif extra.get("clicks_mine"):
             bonus += 0.03
             signals.append(f"you got {extra['clicks_mine']} clicks from this search")
-        pinned, blocked = k["norm"] in pins, k["norm"] in blocks
-        if pinned and label not in ("exact", "close"):
-            label = "close"
+        if pinned and label in ("loose", "unrelated", "unjudged"):
+            label = "close"            # the seller's pin overrules the AI model's fit judgement, never a wrong fact
         score = 0.55 * LABEL_SCORE.get(label, 0.0) + 0.35 * vol_score + 0.10 * opp + bonus + (1.0 if pinned else 0.0)
-        if label in ("unrelated", "wrong_attribute", "unjudged"):
-            reasons.append(f"misleading: {misleading}" if misleading else LABEL_REASON.get(label, label))
+        if label == "wrong_attribute":
+            # Misleading (the code guard, or either AI model: the more careful answer wins): a pin can't use it.
+            hard.append(f"misleading: {misleading}" if misleading else LABEL_REASON[label])
+        elif label in ("unrelated", "unjudged"):
+            reasons.append(LABEL_REASON[label])
         if other_brand:
             hard.append(f"other brand: {other_brand}")
         if own_brand:
@@ -289,9 +358,10 @@ def score_keywords(card: dict, keywords: list[dict], relevance: dict, brands: li
             "score": round(score, 4) if eligible else 0.0,
             "eligible": eligible,
             "pinned": pinned and eligible,
+            "pin_refused": pinned and not blocked and not eligible,   # a hard rule wins over the seller's pin
             "blocked": blocked,
-            "ai_label": rel.get("label", "unjudged"),
-            "second_opinion": rel.get("second"),
+            "ai_label": rel.get("first", rel.get("label", "unjudged")),   # the first model's answer
+            "second_opinion": rel.get("second"),                          # the second model's, if asked
             "excluded_because": "; ".join(reasons),
             "words": len(k["norm"].split()),
         })
@@ -308,19 +378,21 @@ def coverage(text: str, scored: list[dict], lang: str, backend: str = "") -> dic
     """Share of the relevant search demand whose every word appears in the listing (title, highlights,
     bullets, backend). Amazon matches words, so a query is covered when all its words are present."""
     sw = stopwords(lang)
-    have = set(words(text + " " + backend))
+    listing = text + " " + backend
     total = covered = 0.0
     n_total = n_cov = 0
     missing = []
     for k in scored:
         if not k.get("eligible") or k.get("label", "exact") not in ("exact", "close"):
             continue
-        need = set(words(k["term"])) - sw
+        # Japanese and Chinese words are also found inside a longer run ('LEDデスクライト 5段階調光').
+        need = set(words(script_split(k["term"]))) - sw
         if not need:
             continue
         w = _weight(k)
         total += w
         n_total += 1
+        have = has_words(listing, need)
         if need <= have:
             covered += w
             n_cov += 1
@@ -402,28 +474,64 @@ def build_plan(scored: list[dict], groups: list[dict], share_text: bool) -> dict
         has_data = 1.0 if (k.get("volume") or k.get("sfr") or (k.get("extra") or {}).get("sqp_volume")) else 0.0
         return 0.45 * k["volume_score"] + 0.3 * k.get("opportunity", 0.5) + 0.15 * proof + 0.1 * has_data
     targets = [k["term"] for k in sorted(long_tail, key=lambda k: -target_value(k))[:3]]
+    # Every pin (the control panel allows up to 10): each one is checked in every draft (missing_pins).
     plan = {"title_keywords": title_kw, "groups": [{k: v for k, v in g.items() if k != "weight"} for g in ranked_groups[:6]],
-            "target_phrases": targets, "must_include": pinned[:5]}
+            "target_phrases": targets, "must_include": pinned}
     if not share_text:
-        plan = {"title_keywords": [], "groups": [], "target_phrases": [], "must_include": pinned[:5],
-                "note": "keyword text sharing is off (LLM_SHARE_KEYWORD_TEXT=no); write from facts and seed words"}
+        plan = plan_without_keywords()
     return plan
+
+
+def plan_without_keywords() -> dict:
+    """Concern C15: with keyword sharing off no keyword text goes to the AI model, pins included. The seller adds
+    pins to a draft with Edit (the drafts report them as missing)."""
+    return {"title_keywords": [], "groups": [], "target_phrases": [], "must_include": [],
+            "note": "keyword text sharing is off (LLM_SHARE_KEYWORD_TEXT=no); write from facts and seed words"}
 
 
 # ---------------------------------------------------------------- backend search terms
 def pack_backend(*, scored: list[dict], shown_text: str, card: dict, brands: list[str], limit_bytes: int) -> str:
     """Fill the backend field with the words that complete the most search demand per byte.
-    Only words not already shown (title, highlights, bullets). Never brands (own or others), ASINs,
-    promo words, or numbers that are not product facts. Only close-fit keywords count."""
-    from ..listing.rules import PROMO_PHRASES, SUBJECTIVE_WORDS
+    Only words not already shown (title, highlights, bullets). Never brands (own, others, or the names of
+    things the product works with), ASINs, promo words, or numbers that are not product facts. Only close-fit
+    keywords count."""
+    from ..listing.rules import AI_DIRECTED, BADGE_PHRASES, PROMO_PHRASES, SUBJECTIVE_WORDS
 
     c = normalise(card)
     sw = stopwords(c["language"])
     shown = set(words(shown_text))
-    blocked_phrases = [c["brand"]] + list(brands)
-    blocked_words = {norm_text(b) for b in blocked_phrases if b and len(norm_text(b).split()) == 1}
-    banned = {norm_text(p) for p in PROMO_PHRASES + SUBJECTIVE_WORDS if len(p.split()) == 1}
+    not_brand = {norm_text(x) for x in c["not_a_brand"]}
+    blocked_phrases = [b for b in [c["brand"]] + list(brands) + c["competitor_brands"]
+                       if norm_text(b) and norm_text(b) not in not_brand]
+    # A brand the product works with ('Samsung' for a Galaxy S24 case) is allowed in the title and bullets, so its
+    # searches still count for their other words; but no word of it, and no brand or model word of the names on
+    # the card ('Galaxy', 'S24'), goes into the backend: Amazon allows no brand there, 'compatible with' ones included.
+    compatible = compatible_text(c)
+    names = [b for b in blocked_phrases if contains_phrase(compatible, b)]
+    skip_phrases = [b for b in blocked_phrases if b not in names]
+    blocked_words = {norm_text(b) for b in blocked_phrases if len(norm_text(b).split()) == 1} \
+        | {w for b in names for w in words(b)} | compatible_name_words(c)
+    # A brand of several words ('Simple Modern') is never completed from the words of different searches, in any
+    # order; and a rejected phrase ('top rated') is never formed by two neighbouring words.
+    brand_sets: dict[str, list[set[str]]] = {}        # word -> the brands it is part of
+    for b in blocked_phrases:
+        s = set(words(b)) - sw or set(words(b))
+        for w in s:
+            brand_sets.setdefault(w, []).append(s)
+    rejected = PROMO_PHRASES + SUBJECTIVE_WORDS + BADGE_PHRASES + AI_DIRECTED
+    banned = {norm_text(p) for p in rejected if len(p.split()) == 1}
+    rejected_seqs: dict[str, list[list[str]]] = {}    # last word -> the phrases it ends
+    for p in rejected:
+        ws = words(p)
+        if len(ws) >= 2:
+            rejected_seqs.setdefault(ws[-1], []).append(ws)
     number_text = number_facts_text(c)
+
+    def completes_rejected(w: str, chosen: list[str]) -> bool:
+        if any(s <= set(chosen) | {w} for s in brand_sets.get(w, ())):
+            return True
+        return any(len(s) <= len(chosen) + 1 and chosen[len(chosen) + 1 - len(s):] == s[:-1]
+                   for s in rejected_seqs.get(w, ()))
 
     def ok_word(w: str) -> bool:
         if w in sw or w in shown or w in blocked_words or w in banned or find_asins(w):
@@ -435,7 +543,7 @@ def pack_backend(*, scored: list[dict], shown_text: str, card: dict, brands: lis
     for k in scored:
         if not k["eligible"] or k.get("label", "exact") not in ("exact", "close"):
             continue
-        if any(contains_phrase(k["term"], b) for b in blocked_phrases if b):
+        if any(contains_phrase(k["term"], b) for b in skip_phrases):
             continue
         need = [w for w in dict.fromkeys(words(k["term"])) if w not in sw and w not in shown]
         if not need or not all(ok_word(w) for w in need):
@@ -458,7 +566,7 @@ def pack_backend(*, scored: list[dict], shown_text: str, card: dict, brands: lis
         best, best_val = None, 0.0
         for w, g in gains.items():
             add = utf8_len(w) + (1 if chosen else 0)
-            if size + add > limit_bytes:
+            if size + add > limit_bytes or completes_rejected(w, chosen):
                 continue
             val = g / add
             if val > best_val or (val == best_val and best is not None and first_seen[w] < first_seen[best]):

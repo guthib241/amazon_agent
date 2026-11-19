@@ -46,18 +46,36 @@ def _open_temp(path: Path):
 
 # The name _open_temp gives its temp files. Only files named exactly like this are ever cleaned up.
 _TEMP_NAME = re.compile(r"\.[0-9a-f]{8}\.tmp")
+# Windows reparse tags with this bit stand for another file or folder (symbolic links, junctions); others, such
+# as OneDrive's cloud files, are ordinary folders.
+_NAME_SURROGATE = 0x20000000
+
+
+def _is_link(path: str) -> bool:
+    """A symbolic link or a Windows junction (folder link), on every Python version. os.walk's followlinks=False
+    skips symbolic links only, and os.path.isjunction exists only from Python 3.12. Can't tell: treated as a link."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        tag = getattr(st, "st_reparse_tag", None)
+        return tag is None or bool(tag & _NAME_SURROGATE)
+    return False
 
 
 def remove_stale_temp_files(root: Path, older_than_s: float = 86400) -> int:
     """Delete temp files ('.1a2b3c4d.tmp') that a crash or power cut left behind in `root` and its subfolders,
     if they are older than `older_than_s` seconds (a write in progress is never that old). Nothing else is
-    touched: no other names, no links, no folders outside `root`. Errors are skipped. Returns how many it deleted."""
+    touched: no other names, no links, no folders outside `root` (symbolic links and junctions are never
+    entered). Errors are skipped. Returns how many it deleted."""
     root = Path(root)
     cutoff = time.time() - older_than_s
-    isjunction = getattr(os.path, "isjunction", lambda p: False)   # Windows folder links (Python 3.12+)
     removed = 0
     for folder, subdirs, names in os.walk(root, onerror=lambda e: None, followlinks=False):
-        subdirs[:] = [d for d in subdirs if not isjunction(os.path.join(folder, d))]
+        subdirs[:] = [d for d in subdirs if not _is_link(os.path.join(folder, d))]
         for name in names:
             if not _TEMP_NAME.fullmatch(name):
                 continue

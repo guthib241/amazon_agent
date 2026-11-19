@@ -28,8 +28,15 @@ from .fsutil import atomic_write_csv, atomic_write_json
 REGION_HOSTS = {"na": "sellingpartnerapi-na.amazon.com", "eu": "sellingpartnerapi-eu.amazon.com",
                 "fe": "sellingpartnerapi-fe.amazon.com"}
 LWA_HOST = "api.amazon.com"
-# Report files are downloaded from Amazon's own storage; only these hosts are opened in the sandbox.
-DOC_HOST_PATTERNS = ("tortuga-prod-*.amazonaws.com",)
+# Report files are downloaded from Amazon's own storage buckets (tortuga-prod-na / -eu / -fe); only these exact
+# hosts are opened in the sandbox. No wildcards on purpose: anyone can create an S3 bucket called
+# "tortuga-prod-<anything>" (even with dots in its name), so a pattern would let the worker reach strangers' buckets.
+DOC_HOSTS = (
+    "tortuga-prod-na.s3-external-1.amazonaws.com", "tortuga-prod-na.s3.amazonaws.com",
+    "tortuga-prod-na.s3.us-east-1.amazonaws.com",
+    "tortuga-prod-eu.s3-eu-west-1.amazonaws.com", "tortuga-prod-eu.s3.eu-west-1.amazonaws.com",
+    "tortuga-prod-fe.s3-us-west-2.amazonaws.com", "tortuga-prod-fe.s3.us-west-2.amazonaws.com",
+)
 USER_AGENT = f"amazon_agent/{__version__} (Language=Python; Agent/amazon_agent)"
 SECRET_NAMES = ("spapi_client_id", "spapi_client_secret", "spapi_refresh_token")
 SQP = "GET_BRAND_ANALYTICS_SEARCH_QUERY_PERFORMANCE_REPORT"
@@ -75,7 +82,7 @@ def delete_credentials() -> None:
 
 def sandbox_hosts(region: str) -> set[str]:
     """Hosts the worker may reach when the Amazon connection is set up (nothing extra otherwise)."""
-    return {LWA_HOST, REGION_HOSTS[region], *DOC_HOST_PATTERNS} if region in REGION_HOSTS else set()
+    return {LWA_HOST, REGION_HOSTS[region], *DOC_HOSTS} if region in REGION_HOSTS else set()
 
 
 def last_full_week(today: date | None = None) -> tuple[date, date]:

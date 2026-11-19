@@ -8,7 +8,7 @@ $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
 $pythonw = Join-Path $repo ".venv\Scripts\pythonw.exe"
 if (-not (Test-Path $pythonw)) {
-    Write-Host "Run scripts\setup_windows.ps1 first (no .venv found)." -ForegroundColor Red
+    Write-Host "Run scripts\setup_windows.bat first (no .venv found)." -ForegroundColor Red
     exit 1
 }
 
@@ -27,7 +27,7 @@ $settings = New-ScheduledTaskSettingsSet `
     -RestartInterval (New-TimeSpan -Minutes 15)
 
 Register-ScheduledTask -TaskName "amazon_agent" -Action $action -Trigger @($daily, $logon) -Settings $settings `
-    -Description "amazon_agent: keyword research and listing drafts. Never writes to Amazon. Pause: python -m amazon_agent pause" `
+    -Description "amazon_agent: keyword research and listing drafts. Never writes to Amazon. Pause: agent.bat pause" `
     -Force | Out-Null
 
 Write-Host "Scheduled task 'amazon_agent' installed: daily at $Time and 5 minutes after you log on."

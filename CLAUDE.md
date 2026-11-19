@@ -5,7 +5,7 @@ This project builds `amazon_agent`, a keyword research and listing optimisation 
 ## Read first
 
 - `docs/compliance_rules.md`: these rules are hard limits. Never write code that breaks them.
-- `docs/amazon_policies_index.md`: every Amazon agreement, policy and law that governs the agent, with official links and a concerns map (C1–C14). Check it before adding any feature.
+- `docs/amazon_policies_index.md`: every Amazon agreement, policy and law that governs the agent, with official links and a concerns map (C1–C15). Check it before adding any feature.
 - `research/01_keywords_listing_cosmo_rufus.md`: keyword methods, listing rules, COSMO and Rufus.
 - `research/02_worldwide_marketplaces.md`: per-store rules for all 23 Amazon marketplaces.
 - `research/03_country_neutral_round.md`: methods, automation rules, SP-API roles.
@@ -35,7 +35,7 @@ This project builds `amazon_agent`, a keyword research and listing optimisation 
 - The UI (`amazon_agent/ui/`) listens on 127.0.0.1 only, needs the per-start token cookie, checks the Host header, and requires `X-Agent: 1` on every POST. Never load scripts, fonts or images from the internet in the page.
 - The API key lives in the OS key store (`keystore.py`, Windows Credential Manager). Never write it to files, logs, the ledger or API responses (only the masked form).
 - The activity feed is written by code (`activity.py`), never by an AI model, so it costs nothing.
-- `run` installs `sandbox.py` (network only to `sandbox.AI_HOSTS`, writes only in the data folder, no programs). Adding a host (for example SP-API in phase 3) must be a deliberate edit to `AI_HOSTS`, with a test.
+- `run` installs `sandbox.py` (network only to `sandbox.AI_HOSTS`, writes only in the data folder, no programs). Adding a host must be a deliberate edit to `AI_HOSTS` (or, for the Amazon hosts, to `spapi.sandbox_hosts`), with a test.
 
 ## Automation rules
 
@@ -45,7 +45,7 @@ This project builds `amazon_agent`, a keyword research and listing optimisation 
 
 ## Keyword rules added in 0.5
 
-- Pins never override the hard rules (other brands, ASINs, numbers not in the card); `score_keywords` keeps those in `hard`.
+- Pins never override the hard rules (other brands, ASINs, numbers not in the card, searches the misleading-keyword guard refuses); `score_keywords` keeps those in `hard`.
 - Second opinion: the more careful label wins (`brain.CAUTION`); `wrong_attribute` from either model wins.
 - Names in the card's `works_with` are compatibility, not other brands.
 - When changing scoring or guards, run `tests/test_bench.py`: the gold answers must still score 100% with a perfect model.
@@ -63,7 +63,7 @@ This project builds `amazon_agent`, a keyword research and listing optimisation 
 ## Tech defaults
 
 - Python 3.11+
-- One folder per product: `data/products/<slug>/` with `product_card.yaml`, `raw/` (git-ignored), `processed/`, `drafts/`, `log/`. The listing writer may use only facts from the product card.
+- One folder per product: `data/products/<slug>/` with `product_card.yaml`, `raw/` (git-ignored), `processed/`, `drafts/`, `log/`, `reports/` (git-ignored). The listing writer may use only facts from the product card.
 - Titles are brand-first: keyword space = store title limit − brand length − 1. Never put the brand (or any brand) in backend search terms.
 - No ads features for now; keyword data comes from Amazon's Product Opportunity Explorer and Brand Analytics downloads, not Helium 10.
 - Log every listing version with date and the metrics that followed, so the launch becomes its own case study.

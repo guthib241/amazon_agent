@@ -1,33 +1,37 @@
 # Product card: one per product. Copy to data/products/<product_slug>/product_card.yaml
+# (or click New product in the app, which writes it for you).
 # The listing writer may use ONLY the facts written here. Leave a field empty rather than guess.
 
 brand: ""                 # exactly as registered in Brand Registry; always placed first in the title
-product_name: ""          # your internal name for this product
-store: ""                 # e.g. amazon.com, amazon.co.uk (decides title limit, byte limit, language)
-language: ""              # listing language for that store
+product_name: ""          # your own short name for this product
+store: ""                 # Amazon store you will sell in, e.g. amazon.com, amazon.co.uk, amazon.de (decides title limit, byte limit, language)
+language: ""              # listing language code, e.g. en or de; must be one the store accepts
+asin: ""                  # your product's ASIN, once the listing exists (for Search Query Performance and Business Reports)
 
 what_it_is: ""            # plain description, e.g. "insulated stainless steel water bottle"
-category: ""              # Amazon category / product type if known
+category: ""              # Amazon category or product type, if known
 
-key_features:             # one fact per line, most important first
+key_features:             # facts about the product, one per line, most important first
   - ""
-material: ""
-size_or_capacity: ""
-colour_or_variants: []
-pack_count: ""
-whats_in_the_box: []
+material: ""              # main material(s)
+size_or_capacity: ""      # size, dimensions, capacity or weight, with units
+colour_or_variants: []    # colours or variants
+pack_count: ""            # how many in one pack
+whats_in_the_box: []      # everything in the box
 
-who_it_is_for: []         # audiences, e.g. "hikers", "kids 6+"
-used_for: []              # uses / activities
-used_where: []            # places, e.g. "office", "car"
-season_or_occasion: []    # e.g. "summer", "gift"
-works_with: []            # compatible / companion products (only if true)
+who_it_is_for: []         # who uses it, e.g. "hikers", "kids 6+"
+used_for: []              # what it is used for (uses, activities)
+used_where: []            # where it is used, e.g. "office", "car"
+season_or_occasion: []    # seasons, occasions, gift uses, e.g. "summer", "gift"
+works_with: []            # things it works with (only if true)
 
-claims_with_proof:        # only claims you can back with documents (tests, certificates)
+claims_with_proof:        # only claims you can prove with a document (test report, certificate)
   - claim: ""
-    proof: ""             # what document proves it
+    proof: ""             # which document proves it
 
-do_not_say: []            # words or claims you never want in the listing
+do_not_say: []            # words or claims never to use in the listing
 
-seed_words: []            # starting words for keyword research (agent proposes, you confirm)
-competitor_asins: []      # optional: closest competitors, for filtering Top Search Terms by ASIN
+seed_words: []            # starting search words for keyword research (agent proposes, you confirm)
+competitor_asins: []      # optional: closest competitor ASINs, only for your own filtering of Top Search Terms (the agent doesn't read it)
+competitor_brands: []     # optional: competitor brand names to keep out of your listing
+not_a_brand: []           # optional: words the agent wrongly treats as a brand

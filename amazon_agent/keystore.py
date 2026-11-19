@@ -87,6 +87,8 @@ def mask(key: str) -> str:
 
 
 # ---- other secrets (Amazon SP-API keys), same secure store
+# Only on a PC without a secure key store, the keys are read from .env instead, under the upper-case name
+# (spapi_client_id -> SPAPI_CLIENT_ID).
 def get_secret(name: str) -> str:
     kr = _keyring()
     if kr is None:
@@ -102,7 +104,9 @@ def get_secret(name: str) -> str:
 def set_secret(name: str, value: str) -> None:
     kr = _keyring()
     if kr is None:
-        raise KeyStoreUnavailable("No secure key store on this computer. Put the Amazon keys in the .env file instead.")
+        raise KeyStoreUnavailable("No secure key store on this computer. Put the Amazon keys in the .env file "
+                                  "instead, as SPAPI_CLIENT_ID, SPAPI_CLIENT_SECRET and SPAPI_REFRESH_TOKEN, "
+                                  "together with SPAPI_REGION and SPAPI_MARKETPLACE_ID.")
     kr.set_password(SERVICE, name, value)
 
 

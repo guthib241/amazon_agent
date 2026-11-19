@@ -9,23 +9,66 @@ from pathlib import Path
 from ..fsutil import read_json
 from ..keywords.importers import raw_files
 from ..product.card import normalise
-from ..textutil import stopwords, words
+from ..stores import UnknownStore, find_store
+from ..textutil import has_words, script_split, stopwords, words
 
 NON_LATIN = {"ja", "ar", "hi"}
+_SCRIPT_OF = {"ja": "cjk", "ar": "arabic", "hi": "devanagari"}
 
 
-def _script(text: str) -> str:
-    for ch in text:
-        if ch.isalpha():
-            name = unicodedata.name(ch, "")
-            if "CJK" in name or "HIRAGANA" in name or "KATAKANA" in name:
-                return "cjk"
-            if "ARABIC" in name:
-                return "arabic"
-            if "DEVANAGARI" in name:
-                return "devanagari"
-            return "latin"
-    return "other"
+def _script_of(ch: str) -> str:
+    name = unicodedata.name(ch, "")
+    if "CJK" in name or "HIRAGANA" in name or "KATAKANA" in name:
+        return "cjk"
+    if "ARABIC" in name:
+        return "arabic"
+    if "DEVANAGARI" in name:
+        return "devanagari"
+    return "latin"
+
+
+def _scripts(text: str) -> set[str]:
+    """Every script the letters of a search are written in: 'iphone 16 ケース' is Latin and Japanese."""
+    return {_script_of(ch) for ch in text if ch.isalpha()}
+
+
+def _expected_scripts(c: dict) -> set[str]:
+    """Scripts this listing's searches are written in: the listing language's (the store's languages if the card
+    has none). On Arabic and Hindi listings many shoppers search in English too, so Latin is expected there."""
+    lang = c["language"].split("-")[0].split("_")[0]
+    langs = {lang} if lang else set()
+    if not langs:
+        try:
+            langs = set(find_store(c["store"]).languages)
+        except UnknownStore:
+            langs = {"en"}
+    out = {_SCRIPT_OF.get(x, "latin") for x in langs}
+    if out & {"arabic", "devanagari"}:
+        out.add("latin")
+    return out
+
+
+def _foreign(scripts: set[str], expected: set[str]) -> bool:
+    """A search is in another language when it has letters of a non-Latin script the listing doesn't use
+    ('led デスクライト' on an English listing), or when it is all Latin and the listing isn't ('iphone 16 case' on a
+    Japanese one). Latin words inside a search in the listing's script are fine: 'iphone 16 ケース'."""
+    if (scripts - {"latin"}) - expected:
+        return True
+    return scripts == {"latin"} and "latin" not in expected
+
+
+_script_split = script_split     # shared with brain.coverage (textutil), so the two never drift
+
+
+def _words(text: str) -> list[str]:
+    """Words, with Latin words glued to Japanese or Chinese text counted as words of their own ('LEDデスクライト'
+    has 'led')."""
+    return words(_script_split(text))
+
+
+def _covers(text: str, need: set[str]) -> bool:
+    """Every needed word is in the text (Japanese and Chinese words also inside a longer run: textutil.has_words)."""
+    return has_words(text, need) == set(need)
 
 
 def check(pdir: Path, card: dict) -> list[dict]:
@@ -41,9 +84,10 @@ def check(pdir: Path, card: dict) -> list[dict]:
             out.append({"level": "warn", "code": "few_relevant",
                         "text": f"only {len(good)} of {len(judged)} keywords fit this product",
                         "fix": "Check that the downloaded files are for this product, and that the product card describes it."})
-        expected = {"ja": "cjk", "ar": "arabic", "hi": "devanagari"}.get(c["language"], "latin")
-        scripts = [_script(k["term"]) for k in scored[:300]]
-        other = sum(1 for s in scripts if s not in (expected, "other"))
+        # Japanese shoppers type 'iphone 16 ケース', and on amazon.in many search in English (see _foreign).
+        expected = _expected_scripts(c)
+        scripts = [_scripts(k["term"]) for k in scored[:300]]
+        other = sum(1 for s in scripts if _foreign(s, expected))
         if scripts and other / len(scripts) > 0.5:
             out.append({"level": "warn", "code": "wrong_language",
                         "text": "most keywords look like a different language than your listing",
@@ -80,9 +124,9 @@ def check(pdir: Path, card: dict) -> list[dict]:
         top = next((k for k in scored if k["eligible"] and k["label"] in ("exact", "close")), None)
         if top and vs:
             sw = stopwords(c["language"])
-            need = set(words(top["term"])) - sw
-            if need and not any(need <= set(words(" ".join([v.get("title", ""), v.get("item_highlights", "")]
-                                                            + (v.get("bullets") or []) + [v.get("backend", "")])))
+            need = set(_words(top["term"])) - sw
+            if need and not any(_covers(" ".join([v.get("title", ""), v.get("item_highlights", "")]
+                                                 + (v.get("bullets") or []) + [v.get("backend", "")]), need)
                                 for v in vs):
                 out.append({"level": "warn", "code": "top_missing",
                             "text": f"your top search '{top['term']}' isn't fully covered by any draft",

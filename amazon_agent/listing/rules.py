@@ -12,9 +12,10 @@ from dataclasses import asdict, dataclass, field
 from ..product.card import facts_text, normalise, number_facts_text
 from ..stores import StoreRules
 from ..textutil import (
+    WORD_CHARS,
     contains_phrase,
+    emoji_labels,
     find_asins,
-    is_emoji_or_symbol,
     norm_text,
     number_cores,
     stopwords,
@@ -68,8 +69,9 @@ PESTICIDE_CLAIMS = {"antibacterial", "anti bacterial", "antimicrobial", "anti mi
 WEAK_CLAIMS = ["treat", "treats", "prevent", "prevents", "heal", "heals", "relief", "natural", "sustainable",
                "recyclable", "water resistant", "durable", "safe"]
 
-_URL_RE = re.compile(r"(https?://|www\.|\b[\w-]+\.(com|net|org|de|co\.uk|in|jp)\b)", re.IGNORECASE)
-_EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.]+\b")
+# WORD_CHARS adds combining marks to \w, so a Hindi or Arabic name ending in a vowel sign is still caught.
+_URL_RE = re.compile(r"(https?://|www\.|\b[" + WORD_CHARS + r"-]+\.(com|net|org|de|co\.uk|in|jp)\b)", re.IGNORECASE)
+_EMAIL_RE = re.compile(r"\b[" + WORD_CHARS + r".+-]+@[" + WORD_CHARS + r"-]+\.[" + WORD_CHARS + r".]+\b")
 _PHONE_RE = re.compile(r"(?<!\d)(\+?\d[\d\s().-]{8,}\d)(?!\d)")
 _HTML_RE = re.compile(r"<[^>]+>")
 
@@ -147,9 +149,9 @@ def _check_common(rep: Report, fld: str, text: str, ctx: dict, *, subjective_lev
 
 
 def _emoji_issue(rep: Report, fld: str, text: str, level: str) -> None:
-    bad = sorted({ch for ch in text if is_emoji_or_symbol(ch)})
+    bad = emoji_labels(text)   # whole emoji as typed; invisible marks named in words
     if bad:
-        rep.add(level, fld, "symbols", "emoji or decorative symbols: " + " ".join(bad))
+        rep.add(level, fld, "symbols", "emoji or decorative symbols: " + ", ".join(bad))
 
 
 def check_listing(listing: dict, card: dict, store: StoreRules, other_brands: list[str] | None = None) -> Report:
@@ -259,6 +261,16 @@ def check_listing(listing: dict, card: dict, store: StoreRules, other_brands: li
         for b in [brand] + ctx["other_brands"]:
             if b and contains_phrase(backend, b):
                 rep.add("error", "backend", "brand_in_backend", f"brand names are not allowed in search terms: '{b}'")
+        # Names from works_with ('Samsung Galaxy S24') are other companies' brands and models: fine in the title or
+        # bullets as compatibility, never in search terms. Same words as the backend packer leaves out, so a backend
+        # typed in the draft editor gets the same check. (Imported here: the keyword brain imports this module.)
+        from ..keywords.brain import compatible_name_words
+
+        typed = set(words(backend))
+        for w in sorted(compatible_name_words(card) & typed):
+            rep.add("error", "backend", "brand_in_backend",
+                    f"'{w}' is part of a name under works_with (another company's brand or model); "
+                    "it can't go in search terms")
         for a in find_asins(backend):
             rep.add("error", "backend", "asin", f"ASIN in search terms: {a}")
         for p in _phrase_hits(backend, PROMO_PHRASES) + _phrase_hits(backend, SUBJECTIVE_WORDS):

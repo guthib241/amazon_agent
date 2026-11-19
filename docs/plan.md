@@ -70,7 +70,9 @@ Requirement: the agent runs on the seller's own PC and must pick up where it sto
 
 Unattended running needs the AI step to run without a person. With option A (AI writing inside Claude Code), the agent does all the exact steps by itself and saves "waiting for drafting" until the seller opens Claude Code. With option B (an AI model API key), the whole loop can run overnight.
 
-## Keys the agent needs (all stored only in `.env` on the PC)
+## Keys the agent needs (kept on the PC, never in git)
+
+Keys are entered in the app (Settings), which keeps them in the operating system's secure key store (Windows Credential Manager on Windows), not in a file. The AI key can also be put in `.env` (`LLM_API_KEY`); a key in the secure store is used first. The SP-API keys are read from `.env` (`SPAPI_CLIENT_ID`, `SPAPI_CLIENT_SECRET`, `SPAPI_REFRESH_TOKEN`) only on a PC that has no secure key store.
 
 | When | Key | Where it comes from |
 |---|---|---|
@@ -88,5 +90,6 @@ data/products/<product_slug>/
 ├── raw/                     POE + Top Search Terms downloads, notes (ignored by git)
 ├── processed/               merged + scored keywords, clusters
 ├── drafts/                  3 listing variants + rule-check report
-└── log/                     approved versions and the weekly scorecard
+├── log/                     approved versions and the weekly scorecard
+└── reports/                 Business Reports and Search Query Performance from Amazon (ignored by git)
 ```

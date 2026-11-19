@@ -1,4 +1,4 @@
-"""Command line: python -m amazon_agent <command>. Run with no command for help."""
+"""Command line: agent.bat <command> (the shortcut that runs this package). Run with no command for help."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from . import __version__, ai_tasks
-from .config import ConfigError, HARD_CEILING_USD, load_settings
+from .config import ConfigError, HARD_CEILING_USD, load_settings, log_saved_settings_problems, saved_settings_problems
 from .crossproduct import overlap_report
 from .fsutil import AlreadyRunning, SingleInstanceLock, atomic_write_json, atomic_write_text, read_json
 from .ledger import Ledger
@@ -18,7 +18,7 @@ from .listing.approve import approve_interactive, mark_published, record_metrics
 from .llm import LLM, LLMError
 from .llm import pricing
 from .logs import setup_logging
-from .pipeline import STEP_NAMES, Ctx, latest_version, list_products, run_all
+from .pipeline import STEP_NAMES, latest_version, list_products, run_all
 from .product.card import facts_hash, load_card, save_card, writer_facts
 from .product.intake import confirm_seeds, run_intake
 from .stores import rules_for
@@ -36,6 +36,8 @@ def _setup(args):
     settings = load_settings()
     settings.ensure_dirs()
     setup_logging(settings.logs_dir, console=not getattr(args, "unattended", False))
+    # Settings are read before the log file is open: a saved setting that was skipped is written to it now.
+    log_saved_settings_problems(settings.data_dir)
     ledger = Ledger(settings.ledger_path)
     llm = LLM(settings, ledger)
     return settings, ledger, llm
@@ -48,7 +50,7 @@ def _product_arg(settings, slug: str) -> str:
     matches = [p for p in products if p.startswith(slug)]
     if len(matches) == 1:
         return matches[0]
-    raise SystemExit(f"Unknown product '{slug}'. Products: {', '.join(products) or 'none yet (run: new)'}")
+    raise SystemExit(f"Unknown product '{slug}'. Products: {', '.join(products) or 'none yet (run: agent.bat new)'}")
 
 
 def cmd_new(args):
@@ -58,7 +60,7 @@ def cmd_new(args):
         slug = run_intake(settings.products_dir, llm, notes=notes)
     if slug:
         ledger.event("product_added", "product card saved", slug)
-        print(f"\nNext: python -m amazon_agent run {slug}")
+        print(f"\nNext: agent.bat run {slug}")
 
 
 def cmd_seeds(args):
@@ -85,7 +87,7 @@ def cmd_seeds(args):
         card["seed_words"] = kept
         save_card(pdir, card)
     ledger.event("seeds_confirmed", f"{len(kept)} seed terms", slug)
-    print(f"Saved {len(kept)} seed terms. Next: python -m amazon_agent run {slug}  (it writes DOWNLOAD_CHECKLIST.txt)")
+    print(f"Saved {len(kept)} seed terms. Next: agent.bat run {slug}  (it writes DOWNLOAD_CHECKLIST.txt)")
 
 
 def cmd_run(args):
@@ -110,7 +112,7 @@ def cmd_run(args):
         return 0
     if not args.unattended:
         if not results:
-            print("No products yet. Add one with: python -m amazon_agent new")
+            print("No products yet. Add one with: agent.bat new")
         print(f"\nStatus file: {settings.reports_dir / 'STATUS.md'}")
     return 0
 
@@ -122,6 +124,9 @@ def cmd_bench(args):
         return 1
     from . import bench
 
+    if settings.stop_file.exists():
+        print(bench.PAUSED_TEXT)
+        return 1
     if not args.no_sandbox:
         from . import sandbox
 
@@ -134,12 +139,33 @@ def cmd_bench(args):
     except AlreadyRunning as exc:
         print(exc)
         return 0
+    if r is None:
+        if not args.unattended:
+            print("\nPaused. The test bench stopped before it finished. "
+                  "To run it again: agent.bat resume, then agent.bat bench")
+        return 0
     if not args.unattended:
-        print(f"\nScore: {r['score']}% of searches used or skipped correctly (AI model alone: {r['score_ai_alone']}%)")
-        print(f"Labels right: {r['label_accuracy']}%   other brands found: {r['brand_detection']}%")
-        print(f"Wrongly used: {r['wrongly_used']}   wrongly skipped: {r['wrongly_skipped']}   cost ${r['cost_usd']:.4f}")
+        def pct(v):   # None: nothing to score (no answered search)
+            return "not scored" if v is None else f"{v}%"
+
+        if r["score"] is None:
+            print("\nNot scored: the AI model answered none of the searches, even when asked again. "
+                  f"Nothing was saved. Cost ${r['cost_usd']:.4f}")
+        else:
+            print(f"\nScore: {pct(r['score'])} of searches used or skipped correctly "
+                  f"(AI model alone: {pct(r['score_ai_alone'])})")
+            print(f"Labels right: {pct(r['label_accuracy'])}   other brands found: {pct(r['brand_detection'])}")
+            print(f"Wrongly used: {r['wrongly_used']}   wrongly skipped: {r['wrongly_skipped']}   "
+                  f"cost ${r['cost_usd']:.4f}")
+            for p in r["products"]:
+                if p["score"] is None:
+                    print(f"{p['product']}: not scored (the AI model answered none of its searches)")
         for m in r["mistakes"][:20]:
             print(f"  - {m['search']!r}: should {m['should']}, agent {m['did']} (AI said {m['ai_label']})")
+        if r.get("not_answered"):
+            print(f"Not answered by the AI model (left out of the score): {r['not_answered']}")
+            for m in r.get("not_answered_searches", [])[:20]:
+                print(f"  - {m['search']!r} ({m['product']})")
     return 0
 
 
@@ -153,7 +179,7 @@ def cmd_status(args):
     settings, ledger, _ = _setup(args)
     products = [_product_arg(settings, args.product)] if args.product else list_products(settings)
     if not products:
-        print("No products yet. Add one with: python -m amazon_agent new")
+        print("No products yet. Add one with: agent.bat new")
     for slug in products:
         card = load_card(settings.products_dir / slug)
         print(f"\n{slug}  ({card['brand']} | {card['store']} | {card['language']})")
@@ -196,7 +222,7 @@ def cmd_approve(args):
     pdir = settings.products_dir / slug
     version = latest_version(pdir)
     if not version:
-        raise SystemExit("No draft yet. Run: python -m amazon_agent run " + slug)
+        raise SystemExit("No draft yet. Run: agent.bat run " + slug)
     with SingleInstanceLock(settings.state_dir / "agent.lock"):
         approve_interactive(pdir, slug, version, ledger)
 
@@ -232,9 +258,9 @@ def cmd_export(args):
 
 def cmd_pause(args):
     settings, ledger, _ = _setup(args)
-    atomic_write_text(settings.stop_file, "Delete this file (or run: python -m amazon_agent resume) to let the agent continue.\n")
+    atomic_write_text(settings.stop_file, "Delete this file (or run: agent.bat resume) to let the agent continue.\n")
     ledger.event("paused", "seller paused the agent")
-    print("Paused. The agent stops at the next safe point and will not start new work until you run: resume")
+    print("Paused. The agent stops at the next safe point and will not start new work until you run: agent.bat resume")
 
 
 def cmd_resume(args):
@@ -251,7 +277,7 @@ def cmd_retry(args):
     if args.step and args.step not in STEP_NAMES:
         raise SystemExit(f"Unknown step. Steps: {', '.join(STEP_NAMES)}")
     ledger.reset_steps(slug, args.step)
-    print(f"Reset {'step ' + args.step if args.step else 'all steps'} for {slug}. Run: python -m amazon_agent run {slug}")
+    print(f"Reset {'step ' + args.step if args.step else 'all steps'} for {slug}. Run: agent.bat run {slug}")
 
 
 def cmd_list(args):
@@ -273,6 +299,8 @@ def cmd_doctor(args):
         print(f"  [X] settings: {exc}")
         return 1
     settings.ensure_dirs()
+    for problem in saved_settings_problems(settings.data_dir):
+        print(f"  [!] {problem}")
     env = settings.root / ".env"
     print(f"  [{'OK' if env.exists() else '!'}] .env file {'found' if env.exists() else 'missing (copy .env.example to .env)'}")
     print(f"  [{'OK' if settings.api_key else '!'}] AI key "
@@ -293,8 +321,8 @@ def cmd_doctor(args):
     print(f"  [{'!' if settings.stop_file.exists() else 'OK'}] {'PAUSED (STOP file)' if settings.stop_file.exists() else 'not paused'}")
     if platform.system() == "Windows":
         r = subprocess.run(["schtasks", "/Query", "/TN", "amazon_agent"], capture_output=True, text=True)
-        print(f"  [{'OK' if r.returncode == 0 else '!'}] Windows scheduled task "
-              f"{'installed' if r.returncode == 0 else 'not installed (run scripts\\install_windows_task.bat)'}")
+        task_state = "installed" if r.returncode == 0 else "not installed (run scripts\\install_windows_task.bat)"
+        print(f"  [{'OK' if r.returncode == 0 else '!'}] Windows scheduled task {task_state}")
     if args.ping:
         _, ledger, llm = _setup(args)
         try:

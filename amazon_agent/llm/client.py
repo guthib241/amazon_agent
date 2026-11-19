@@ -67,12 +67,25 @@ class _TransportStatusError(Exception):
 
     def __init__(self, kind: str, message: str, retry_after: float | None = None):
         super().__init__(message)
-        self.kind = kind            # temporary | fatal | out_of_credit | bad_request | format_unsupported
+        self.kind = kind            # temporary | fatal | out_of_credit | bad_request | format_unsupported | gone
         self.retry_after = retry_after
 
 
 class _TransportNoAnswer(Exception):
     """No answer came back (timeout, connection lost). The call may or may not have been charged."""
+
+
+# A gateway in front of the AI service gave up waiting (504; 524 is Cloudflare's "a timeout occurred"). The request
+# had reached the AI service, which may still have answered it and charged for it, so these count like "no answer".
+_GATEWAY_TIMEOUTS = (504, 524)
+
+
+def _no_answer_from_gateway(exc) -> _TransportNoAnswer | None:
+    status = getattr(exc, "status_code", 0) or 0
+    if status in _GATEWAY_TIMEOUTS:
+        msg = str(getattr(exc, "message", "") or exc)
+        return _TransportNoAnswer(f"the connection timed out on the way (HTTP {status}): {msg}")
+    return None
 
 
 class AnthropicTransport:
@@ -91,7 +104,7 @@ class AnthropicTransport:
         except (a.APITimeoutError, a.APIConnectionError) as exc:
             raise _TransportNoAnswer(str(exc)) from exc
         except a.APIStatusError as exc:
-            raise _classify_status_error(a, exc) from exc
+            raise (_no_answer_from_gateway(exc) or _classify_status_error(a, exc)) from exc
         return _to_response(resp)
 
     # ---- half-price batch requests (Message Batches API)
@@ -102,7 +115,7 @@ class AnthropicTransport:
         except (a.APITimeoutError, a.APIConnectionError) as exc:
             raise _TransportNoAnswer(str(exc)) from exc
         except a.APIStatusError as exc:
-            raise _classify_status_error(a, exc) from exc
+            raise (_no_answer_from_gateway(exc) or _classify_status_error(a, exc)) from exc
         return batch.id
 
     def poll_batch(self, batch_id: str, custom_id: str):
@@ -123,6 +136,9 @@ class AnthropicTransport:
         except (a.APITimeoutError, a.APIConnectionError) as exc:
             raise _TransportNoAnswer(str(exc)) from exc
         except a.APIStatusError as exc:
+            if getattr(exc, "status_code", 0) in (404, 410):
+                # The batch doesn't exist any more (expired or deleted): it can never be collected.
+                raise _TransportStatusError("gone", str(getattr(exc, "message", "") or exc)) from exc
             raise _classify_status_error(a, exc) from exc
 
 
@@ -146,7 +162,8 @@ def _classify_status_error(a, exc) -> _TransportStatusError:
         return _TransportStatusError("out_of_credit", msg)
     if status in (401, 403):
         return _TransportStatusError("fatal", msg)
-    if status in (408, 409, 429, 500, 502, 503, 504, 529):
+    if status in (408, 409, 429) or status >= 500:
+        # Every 5xx is a passing server or gateway problem (e.g. Cloudflare's 520-524), not a bad request.
         return _TransportStatusError("temporary", msg, retry_after)
     if status == 400 and ("output_config" in low or "json_schema" in low or "format" in low or "schema" in low):
         return _TransportStatusError("format_unsupported", msg)
@@ -294,7 +311,10 @@ class LLM:
 
     def _call_with_retries(self, *, model, system, user, schema, max_tokens, effort, purpose, product, step, cache_key) -> LLMResponse:
         transport = self._get_transport()
-        if self.use_batch and self._batch_ok and hasattr(transport, "submit_batch"):
+        # A half-price request sent earlier (e.g. overnight) for this same call is always collected, whatever
+        # mode this run is in: sending it again normally would pay for it twice.
+        sent_earlier = self._pending_path(cache_key).exists() and hasattr(transport, "poll_batch")
+        if sent_earlier or (self.use_batch and self._batch_ok and hasattr(transport, "submit_batch")):
             resp = self._call_batch(transport=transport, model=model, system=system, user=user, schema=schema,
                                     max_tokens=max_tokens, effort=effort, purpose=purpose, product=product,
                                     step=step, cache_key=cache_key)
@@ -365,12 +385,17 @@ class LLM:
     def _call_batch(self, *, transport, model, system, user, schema, max_tokens, effort, purpose, product, step,
                     cache_key) -> LLMResponse | None:
         """Half price, slower. The request id is saved before waiting, so after a restart the same answer is
-        collected instead of paying twice. Returns None to fall back to a normal request."""
+        collected instead of paying twice. Returns None to fall back to a normal request.
+        A new half-price request is sent only when this run uses half-price mode (use_batch). A request sent
+        earlier is always collected; outside half-price mode it is checked once, without a long wait."""
         act = activity.current()
-        pend_path = self.cache_dir / "pending" / f"{cache_key}.json"
+        pend_path = self._pending_path(cache_key)
         custom_id = cache_key[:64]
         pend = read_json(pend_path, None)
+        wait = self.use_batch
         if pend is None:
+            if not (self.use_batch and self._batch_ok and hasattr(transport, "submit_batch")):
+                return None
             structured = self._structured_ok.get(model, True)
             request = self._build_request(model, system, user, schema, max_tokens, effort, structured)
             prompt_est = pricing.estimate_prompt_tokens(system, request["messages"][0]["content"], json.dumps(schema))
@@ -401,16 +426,33 @@ class LLM:
                      detail="Half-price answers can take from minutes to hours. Progress is saved.")
         else:
             act.info(f"Checking on a half-price request sent earlier ({activity.purpose_text(purpose)})")
-        deadline = time.monotonic() + 60 * self.settings.batch_max_wait_min
+        deadline = time.monotonic() + (60 * self.settings.batch_max_wait_min if wait else 0)
         while True:
             try:
                 res = transport.poll_batch(pend["batch_id"], custom_id)
-            except (_TransportNoAnswer, _TransportStatusError) as exc:
-                if isinstance(exc, _TransportStatusError) and exc.kind in ("fatal", "out_of_credit"):
+            except _TransportNoAnswer:
+                res = None
+            except _TransportStatusError as exc:
+                if exc.kind in ("fatal", "out_of_credit"):
                     raise LLMFatalError(f"AI service refused the request: {exc}") from exc
+                if exc.kind == "gone":
+                    # The request doesn't exist any more (it expired or was deleted). We can't know whether
+                    # it was charged, so its worst case stays counted. Any other error (a passing server or
+                    # gateway problem) is not a reason to give up: the request may still be answered and billed.
+                    self.ledger.settle_llm(pend["call_id"], status="unknown_charge",
+                                           cost_usd=float(pend.get("worst") or 0.0),
+                                           note=f"batch can't be checked any more ({exc.kind}): {exc}")
+                    pend_path.unlink(missing_ok=True)
+                    act.warn("A half-price request sent earlier can't be checked any more, so it was sent normally. "
+                             "Its highest possible cost stays counted in your AI spending.", str(exc))
+                    return None
                 res = None
             if res is None:
                 if time.monotonic() >= deadline:
+                    if not wait:
+                        raise LLMTemporaryError(
+                            f"{purpose}: waiting for the half-price answer sent earlier (still being processed). "
+                            "The next run collects it at no extra cost.")
                     raise LLMTemporaryError(f"{purpose}: the half-price request is still being processed. "
                                             "The next run collects the answer at no extra cost.")
                 self._sleep(self.batch_poll_s)
@@ -429,6 +471,9 @@ class LLM:
             pend_path.unlink(missing_ok=True)
             act.warn(f"A half-price request ended without an answer ({kind}), so it was sent normally", str(payload))
             return None
+
+    def _pending_path(self, cache_key: str) -> Path:
+        return self.cache_dir / "pending" / f"{cache_key}.json"
 
     def _maybe_warn_budget(self) -> None:
         spent = self.ledger.committed_total()

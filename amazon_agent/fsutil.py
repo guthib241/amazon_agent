@@ -7,8 +7,12 @@ import hashlib
 import io
 import json
 import os
+import re
+import shutil
+import stat
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Iterable
 
@@ -27,16 +31,93 @@ def _replace_with_retry(tmp: Path, target: Path, attempts: int = 20) -> None:
             time.sleep(0.25 * (i + 1))
 
 
-def atomic_write_bytes(path: Path, data: bytes) -> None:
-    """Write to a temp file, flush to disk, then swap it in. A power cut never leaves half a file."""
+def _open_temp(path: Path):
+    """A new temp file next to the target (same folder, so the swap is atomic and stays inside the data folder).
+    Its name is unique to this call, so two threads or processes writing the same file never share one.
+    The name has a fixed short length (13 characters), so a long target name never makes the temp path
+    too long for the disk (255-character names) or for Windows (260-character paths)."""
+    while True:
+        tmp = path.with_name(f".{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            return tmp, open(tmp, "xb")
+        except FileExistsError:
+            continue
+
+
+# The name _open_temp gives its temp files. Only files named exactly like this are ever cleaned up.
+_TEMP_NAME = re.compile(r"\.[0-9a-f]{8}\.tmp")
+# Windows reparse tags with this bit stand for another file or folder (symbolic links, junctions); others, such
+# as OneDrive's cloud files, are ordinary folders.
+_NAME_SURROGATE = 0x20000000
+
+
+def _is_link(path: str) -> bool:
+    """A symbolic link or a Windows junction (folder link), on every Python version. os.walk's followlinks=False
+    skips symbolic links only, and os.path.isjunction exists only from Python 3.12. Can't tell: treated as a link."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        tag = getattr(st, "st_reparse_tag", None)
+        return tag is None or bool(tag & _NAME_SURROGATE)
+    return False
+
+
+def remove_stale_temp_files(root: Path, older_than_s: float = 86400) -> int:
+    """Delete temp files ('.1a2b3c4d.tmp') that a crash or power cut left behind in `root` and its subfolders,
+    if they are older than `older_than_s` seconds (a write in progress is never that old). Nothing else is
+    touched: no other names, no links, no folders outside `root` (symbolic links and junctions are never
+    entered). Errors are skipped. Returns how many it deleted."""
+    root = Path(root)
+    cutoff = time.time() - older_than_s
+    removed = 0
+    for folder, subdirs, names in os.walk(root, onerror=lambda e: None, followlinks=False):
+        subdirs[:] = [d for d in subdirs if not _is_link(os.path.join(folder, d))]
+        for name in names:
+            if not _TEMP_NAME.fullmatch(name):
+                continue
+            p = os.path.join(folder, name)
+            try:
+                st = os.lstat(p)
+                if not stat.S_ISREG(st.st_mode) or st.st_mtime > cutoff:
+                    continue
+                os.unlink(p)
+                removed += 1
+            except OSError:
+                continue
+    return removed
+
+
+def _write_via_temp(path: Path, write) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with open(tmp, "wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    _replace_with_retry(tmp, path)
+    tmp, fh = _open_temp(path)
+    try:
+        with fh:
+            write(fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace_with_retry(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write to a temp file, flush to disk, then swap it in. A power cut never leaves half a file."""
+    _write_via_temp(path, lambda fh: fh.write(data))
+
+
+def atomic_copy_file(src: Path, target: Path) -> None:
+    """Copy a file the same safe way (temp file next to the target, flushed to disk, then swapped in)."""
+    with open(src, "rb") as fin:
+        _write_via_temp(target, lambda fh: shutil.copyfileobj(fin, fh, 1 << 20))
 
 
 def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:

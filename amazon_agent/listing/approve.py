@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import threading
 from datetime import date
 from pathlib import Path
 from typing import Callable
@@ -20,9 +22,36 @@ class ApprovalError(ValueError):
     pass
 
 
+_VERSION_NAME = re.compile(r"v[0-9]+")          # v001, v002 ...
+_LABEL_NAME = re.compile(r"[A-Z][0-9]*")        # A, B, C, and drafts you edited: A2, B3 ...
+_approve_lock = threading.Lock()                # the control panel answers clicks on several threads
+
+
+def is_draft_version(version) -> bool:
+    return isinstance(version, str) and _VERSION_NAME.fullmatch(version) is not None
+
+
+def is_draft_label(label) -> bool:
+    return isinstance(label, str) and _LABEL_NAME.fullmatch(label) is not None
+
+
+def check_draft_names(version, label=None) -> None:
+    """Draft versions and labels become folder and file names, so only real draft names are accepted (never a
+    path): nothing outside the product's drafts folder can be read or written through them."""
+    if not is_draft_version(version):
+        raise ApprovalError("That draft version doesn't exist. Reload the page and choose a draft again.")
+    if label is not None and not is_draft_label(label):
+        raise ApprovalError("That draft doesn't exist. Reload the page and choose a draft again.")
+
+
 def approve_variant(pdir: Path, product: str, version: str, label: str, ledger: Ledger, note: str = "",
                     approved_by: str = "seller") -> Path:
-    """Approve one variant. Refuses variants that still break a rule. Returns the paste-ready file."""
+    """Approve one variant. Refuses variants that still break a rule. Returns the paste-ready file.
+    Safe to repeat: the same approval again (same draft, same person, no new note, not published yet), for
+    example after a double click, logs nothing new and returns the same file. When someone else approves
+    that draft (the seller after auto-approve), or adds a note, the log row is updated to say so: one row
+    per approved draft, and a person's approval is never dropped."""
+    check_draft_names(version, label)
     vdir = pdir / "drafts" / version
     data = read_json(vdir / "variants.json")
     if not data:
@@ -34,22 +63,46 @@ def approve_variant(pdir: Path, product: str, version: str, label: str, ledger: 
         raise ApprovalError("This variant still breaks a rule and can't be approved: "
                             + "; ".join(f"{e['field']}: {e['message']}" for e in variant["report"]["errors"]))
     review = read_json(vdir / "review.json", None)
-    today = date.today().isoformat()
-    out = pdir / "drafts" / "approved" / f"{today}_{version}_{label}.txt"
-    atomic_write_text(out, (vdir / f"variant_{label}.txt").read_text(encoding="utf-8"))
-    append_csv_row(pdir / "log" / "listing_versions.csv", VERSIONS_HEADER, [
-        today, version, label, data["store"], variant["title"], len(variant["title"]), utf8_len(variant["backend"]),
-        len(variant["report"]["warnings"]), (review or {}).get("recommended", ""), data.get("model_main", ""),
-        approved_by, "", note,
-    ])
-    ledger.event("approved", f"{version} variant {label}", product)
-    # Show the approval step as done right away (the next run confirms it).
-    ledger.finish_step(product, "approval", "done", f"Draft {version} approved")
+    text = (vdir / f"variant_{label}.txt").read_text(encoding="utf-8")
+    log_path = pdir / "log" / "listing_versions.csv"
+    with _approve_lock:
+        rows = read_csv_dicts(log_path)
+        last = rows[-1] if rows else None
+        if (last and last.get("draft_version") == version and last.get("variant") == label
+                and not last.get("published_on")):
+            day = last.get("approved_on") or ""
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+                day = date.today().isoformat()
+            out = pdir / "drafts" / "approved" / f"{day}_{version}_{label}.txt"
+            if not out.exists():
+                atomic_write_text(out, text)
+            notes = last.get("notes") or ""
+            new_note = bool(note) and note not in notes.split("; ")
+            if last.get("approved_by") != approved_by or new_note:
+                last["approved_by"] = approved_by
+                if new_note:                    # keep the earlier note too (for example why auto-approve chose it)
+                    last["notes"] = f"{notes}; {note}" if notes else note
+                atomic_write_csv(log_path, VERSIONS_HEADER, [[r.get(h, "") for h in VERSIONS_HEADER] for r in rows])
+                ledger.event("approved", f"{version} variant {label} ({approved_by})", product)
+            ledger.finish_step(product, "approval", "done", f"Draft {version} approved")
+            return out
+        today = date.today().isoformat()
+        out = pdir / "drafts" / "approved" / f"{today}_{version}_{label}.txt"
+        atomic_write_text(out, text)
+        append_csv_row(log_path, VERSIONS_HEADER, [
+            today, version, label, data["store"], variant["title"], len(variant["title"]),
+            utf8_len(variant["backend"]), len(variant["report"]["warnings"]), (review or {}).get("recommended", ""),
+            data.get("model_main", ""), approved_by, "", note,
+        ])
+        ledger.event("approved", f"{version} variant {label}", product)
+        # Show the approval step as done right away (the next run confirms it).
+        ledger.finish_step(product, "approval", "done", f"Draft {version} approved")
     return out
 
 
 def approve_interactive(pdir: Path, product: str, version: str, ledger: Ledger,
                         ask: Callable[[str], str] = input, say: Callable[[str], None] = print) -> bool:
+    check_draft_names(version)
     vdir = pdir / "drafts" / version
     data = read_json(vdir / "variants.json")
     review = read_json(vdir / "review.json", None)
@@ -58,10 +111,12 @@ def approve_interactive(pdir: Path, product: str, version: str, ledger: Ledger,
         r = v["report"]
         say(f"  {v['label']}: {v['title']}")
         say(f"     {len(r['errors'])} errors, {len(r['warnings'])} warnings, status {v['status']}")
-    if review:
+    if review and str(review.get("recommended") or "").strip().lower() == "none":
+        say(f"\n  The final review found serious problems in every draft. {review.get('reason', '')}")
+    elif review:
         say(f"\n  Final review recommends: {review.get('recommended')}. {review.get('reason', '')}")
     choice = ask("\nWhich variant do you approve? (A/B/C, Enter to cancel): ").strip().upper()
-    variant = next((v for v in data["variants"] if v["label"] == choice), None)
+    variant = next((v for v in data["variants"] if v["label"] == choice), None) if is_draft_label(choice) else None
     if variant is None:
         say("Nothing approved.")
         return False
@@ -80,19 +135,20 @@ def approve_interactive(pdir: Path, product: str, version: str, ledger: Ledger,
     out = approve_variant(pdir, product, version, choice, ledger, note, approved_by="seller (command line)")
     say(f"\nApproved. Paste-ready file: {out}")
     say("This version of the agent does not write to Amazon. Paste it into Seller Central yourself, then run:")
-    say(f"  amazon_agent published {product}")
+    say(f"  agent.bat published {product}")
     return True
 
 
 def mark_published(pdir: Path, product: str, ledger: Ledger, on: str | None = None) -> str:
     path = pdir / "log" / "listing_versions.csv"
-    rows = read_csv_dicts(path)
-    if not rows:
-        raise ValueError("No approved listing yet.")
-    on = on or date.today().isoformat()
-    date.fromisoformat(on)
-    rows[-1]["published_on"] = on
-    atomic_write_csv(path, VERSIONS_HEADER, [[r.get(h, "") for h in VERSIONS_HEADER] for r in rows])
+    with _approve_lock:                 # approve_variant may rewrite the same log at the same moment
+        rows = read_csv_dicts(path)
+        if not rows:
+            raise ValueError("No approved listing yet.")
+        on = on or date.today().isoformat()
+        date.fromisoformat(on)
+        rows[-1]["published_on"] = on
+        atomic_write_csv(path, VERSIONS_HEADER, [[r.get(h, "") for h in VERSIONS_HEADER] for r in rows])
     ledger.event("published", f"{rows[-1]['draft_version']} variant {rows[-1]['variant']} live on {on}", product)
     return f"{rows[-1]['draft_version']} {rows[-1]['variant']} marked as published on {on}"
 

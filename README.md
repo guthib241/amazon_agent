@@ -40,7 +40,9 @@ Full plan: `docs/plan.md`.
 7. Click **Run now** and watch each step in **Activity**. When the drafts are ready, open **Drafts**, approve one, paste it into Seller Central yourself, then mark it as published on **History**.
 8. Optional: **Settings > Schedule** runs the agent every night and after you log on, and catches up on missed runs.
 
-Everything also works from the command line: `agent.bat new | run | status | approve | budget | bench | pause | resume | doctor`.
+Everything also works from the command line: `agent.bat new | run | status | approve | budget | bench | pause | resume | doctor` (`agent.bat` alone lists every command).
+
+The agent runs from this folder: the setup script puts a private Python in `.venv` here, and `agent.bat`, `Start amazon_agent.bat` and the scheduled task use it. `agent.bat` works from any folder you are in. The agent finds its `data` folder, `.env` and `scripts` next to its own code, so installing it somewhere else with `pip install .` isn't supported.
 
 ### The control panel
 
@@ -61,15 +63,19 @@ Everything also works from the command line: `agent.bat new | run | status | app
 - **Free fixes first:** code fixes simple rule problems (too long, banned characters, "best") before any paid AI repair. Unchanged top keywords reuse the last drafts and review (no AI cost). Keyword batches run 4 at a time.
 - **Half-price mode** (Settings): overnight requests use Anthropic's batch service at half price; progress is saved, so a restart collects the same answer without paying twice.
 - **Less manual work:** draft editor with live rule checks, copy buttons per field, Downloads-folder watcher with an inbox, Search Query Performance and Business Report import, "Download approved listings" spreadsheet, desktop alerts, cost preview before each run.
-- **Amazon connection (read-only, optional):** with your SP-API keys, the agent fetches Search Query Performance for your ASINs every week. It never changes anything on Amazon. Built and tested against a simulated Amazon; not yet tried with real Amazon keys.
+- **Amazon connection (read-only, optional):** with your SP-API keys, the agent fetches Search Query Performance for your ASINs every week, each for its product's own store (stores in the region you connect). It never changes anything on Amazon. Built and tested against a simulated Amazon; not yet tried with real Amazon keys.
+
+### Amazon's Choice log (badge_watch.csv)
+
+`data/templates/badge_watch.csv` is your own log of who holds Amazon's Choice for your target searches. Nothing in the agent reads it. Copy it into the product's `log/` folder (not `raw/`, which is for keyword downloads), check each target search by hand (logged out, in a private window, look only) and add one row per check. The agent never checks or scrapes the badge itself (concern C5 in `docs/amazon_policies_index.md`).
 
 ### Version 0.5: check the agent's work, and steer it
 
 - **Test bench** (Agent page, or `agent.bat bench`): about 110 sample searches for 4 made-up products in English, German and Japanese, with the answers a careful seller would accept. It runs your real models once (under $0.20; repeats reuse saved answers) and shows the share sorted correctly, searches wrongly used or wrongly skipped, and every mistake. Run it after adding your API key, and again after changing models.
-- **Misleading-keyword guard:** plain code (no AI) refuses searches that ask for a material, colour, audience or device model your product card says it isn't ("glass water bottle" for a steel bottle, "iPhone 16 Pro case" for an iPhone 16 case). Broader words are allowed ("metal" for steel, "green" for sage green).
+- **Misleading-keyword guard:** plain code (no AI) refuses searches that ask for a material, colour, audience or device model your product card says it isn't ("glass water bottle" for a steel bottle, "iPhone 16 Pro case" for an iPhone 16 case). Broader words are allowed ("metal" for steel, "green" for sage green). It reads searches in your listing's language (plus English for Hindi and Arabic listings) and knows these words mainly in English, German, French, Spanish and Italian, partly in Dutch, Portuguese and Japanese; the AI relevance check still judges every search.
 - **Second opinion:** the writing model re-checks the 30 keywords most likely to reach your title; when the two models disagree, the more careful answer wins. Once per keyword, about 1 to 3 cents per product. Switch it off in Settings.
-- **Names your product works with** ("iPhone 16" on a case) are no longer treated as other brands.
-- **Keyword explorer** (Keywords tab): every keyword with search, filters (used, not used, pinned, blocked, misleading, other brands) and sorting. **Pin** a keyword to put it in every draft or **block** it. Pins can't break Amazon's rules: other brands and facts your card doesn't state stay out.
+- **Names your product works with** ("iPhone 16" on a case) are no longer treated as other brands in the title and bullets. They never go into the backend search terms.
+- **Keyword explorer** (Keywords tab): every keyword with search, filters (used, not used, pinned, blocked, misleading, other brands) and sorting. **Pin** a keyword to put it in every draft or **block** it. Pins can't break Amazon's rules: other brands, misleading searches and facts your card doesn't state stay out (the explorer shows "Pinned, but not allowed"). With keyword text sharing off, pins aren't sent to the AI writer.
 - **File check** (Keyword files tab): see which columns the agent reads from a file and choose them yourself if it guessed wrong. Report-title lines above the table and stray one-letter values are skipped automatically.
 - **Things to check** (Overview): warnings when results look wrong, such as few keywords fitting, files in another language, or keyword files more than 4 weeks old.
 - **Drafts:** phone preview (what a phone shows of the title in search results), and a grid of your top 20 searches showing where each one appears in each draft (title, bullets, backend or missing).
@@ -79,11 +85,22 @@ Everything also works from the command line: `agent.bat new | run | status | app
 
 ### Backups
 
-Settings > Health and backups > **Make a backup** writes `data/backups/backup_<date>.zip`. It leaves out saved AI answers (they can be asked again) and logs. To restore, close the agent and unzip the backup into your `data` folder.
+Settings > Health and backups > **Make a backup** writes `data/backups/backup_<date>.zip` (the last 5 are kept). It leaves out saved AI answers (they can be asked again) and logs. A backup is checked before it is saved: if the progress database is damaged, no backup is made and your earlier backups are kept.
+
+To restore a backup:
+
+1. Close the agent (close its window) and make sure no run is going.
+2. In `data/state`, delete `ledger.sqlite-wal` and `ledger.sqlite-shm` if they are there. They belong to the progress database you are replacing; left in place, they can undo the restore or damage the database. Don't skip this step: for a backup made by an earlier version of the agent, nothing else removes them. (Backups made by this version also carry a note that lets the agent remove them the first time it starts after the restore.)
+3. Unzip the backup into your `data` folder, replacing the files there.
+4. Start the agent again. The activity feed says "Restored your progress from backup_<date>.zip".
+
+AI spending is never rolled back by a restore: the agent keeps its own spending record next to the progress database (`data/state/ledger.sqlite.spending.json`, never put in a backup), so money spent after the backup still counts toward the $100 ceiling and your daily limit. Don't delete that file.
+
+If the agent says its spending record can't be read, it sends no AI call until it can. When another program (antivirus, OneDrive, a backup tool) was holding the file, this clears by itself. If it stays, the file is damaged: close the agent, delete `data/state/ledger.sqlite.spending.json` and start again; the agent rebuilds it from the progress database. If you restored a backup earlier, spending made after that backup is then no longer counted, so check your spending on your Anthropic account and lower the limit in Settings to match.
 
 ### Sandbox and privacy
 
-- The work runs in a **separate sandboxed process**. Its internet access is limited to api.anthropic.com, it can only write inside the `data` folder, and it can't start other programs. These limits switch on at start and can't be switched off from inside the process.
+- The work runs in a **separate sandboxed process**. Its internet access is limited to api.anthropic.com (plus the proxy your PC uses, if it has one) and, once you connect Amazon, Amazon's SP-API for your region, Amazon's login service (api.amazon.com) and Amazon's report-download servers. Amazon store websites are never allowed. It can only write inside the `data` folder, and it can't start other programs. These limits switch on at start and can't be switched off from inside the process.
 - The control panel listens on 127.0.0.1 only and needs a fresh secret link each start. It loads nothing from the internet and never sends your key back to the browser.
 - The sandbox is a guard inside the agent's own process, not a virtual machine. For full isolation the agent can run in Docker later.
 
@@ -103,27 +120,34 @@ Settings > Health and backups > **Make a backup** writes `data/backups/backup_<d
 ## Folder layout
 
 ```
-amazon_agent/
+amazon_agent/                  this folder: run the agent from here
 ├── README.md, CLAUDE.md, .env.example, requirements.txt, pyproject.toml
-├── Start amazon_agent.bat      double-click: opens the control panel
+├── Start amazon_agent.bat     double-click: opens the control panel
 ├── agent.bat                  shortcut: agent.bat <command>
 ├── amazon_agent/              the agent (Python package)
 │   ├── cli.py                 commands
 │   ├── ui/                    control panel: local server + page (no outside code)
 │   ├── activity.py            plain-language live feed (written by code, no AI cost)
 │   ├── sandbox.py             worker guard rails: network, files, programs
-│   ├── keystore.py            API key in Windows Credential Manager
+│   ├── keystore.py            API key and Amazon keys in Windows Credential Manager
+│   ├── spapi.py               Amazon connection, read-only (Search Query Performance)
+│   ├── inbox.py               Downloads-folder watcher and inbox
 │   ├── pipeline.py            per-product steps with resume
 │   ├── ledger.py              SQLite progress ledger, AI spending, audit events, Amazon outbox (phase 4)
 │   ├── config.py              settings, allowed models, $100 ceiling
+│   ├── fsutil.py              safe file saving (temp file + rename), one-agent-at-a-time lock
+│   ├── logs.py                log file (data/logs/agent.log)
+│   ├── textutil.py            text helpers for every store language
 │   ├── llm/                   AI client (budget guard, cache, retries), prices
+│   │   └── schema.py          checks that AI answers have the expected format
 │   ├── ai_tasks.py            every AI instruction and answer format
 │   ├── stores.py              23 stores: title limits, backend bytes, languages
 │   ├── product/               product card, intake wizard
-│   ├── keywords/              importers (POE, Top Search Terms, lists), relevance, second opinion, scoring, groups,
-│   │                          backend packing, misleading-keyword guard (attributes.py), quality alarms (quality.py)
+│   ├── keywords/              importers (POE, Top Search Terms, lists), relevance, second opinion, scoring, backend
+│   │   ├── attributes.py      misleading-keyword guard (free, no AI)
+│   │   └── quality.py         quality alarms
 │   ├── bench.py               test bench: sample searches with known answers
-│   ├── listing/               rule checker, writer + repair ladder, export, approval and logs
+│   ├── listing/               rule checker, free fixes, writer + repair ladder, export, approval and logs
 │   └── crossproduct.py        your own products competing for one keyword
 ├── scripts/                   Windows setup and scheduled task
 ├── config/                    store_overrides.example.yaml
@@ -131,18 +155,26 @@ amazon_agent/
 ├── docs/                      compliance rules, policies index (C1-C15), plan
 ├── research/                  research reports 1-5 and all sources
 └── data/
-    ├── templates/             product_card.yaml, badge_watch.csv
-    └── products/<product>/    product_card.yaml, raw/ (your downloads), processed/, drafts/, log/
+    ├── templates/
+    │   ├── product_card.yaml  product card to copy (New product in the app writes it for you)
+    │   └── badge_watch.csv    your own Amazon's Choice log, filled in by hand
+    └── products/<product>/    one folder per product
+        ├── product_card.yaml  the only facts the listing writer may use
+        ├── raw/               your keyword downloads (not in git)
+        ├── processed/         merged and scored keywords (not in git)
+        ├── drafts/            listing drafts and rule checks
+        ├── log/               approved versions and metrics
+        └── reports/           Business Reports and Search Query Performance from Amazon (not in git)
 ```
 
 ## Status
 
 - [x] Research 1-5, policies index, compliance rules
-- [x] Version 0.1 of the agent (phase 1, offline brain): intake, seed terms, importers, relevance, scoring, intent groups, brand-first writer with 3 variants, rule checker with repair ladder, Opus review, approval, version and metrics logs, cross-product check, resume after restart, $100 hard cap, Windows scheduled task
-- [x] Version 0.5: test bench, misleading-keyword guard, second opinion, keyword explorer with pins and blocks, file check, quality alarms, phone preview, coverage grid, draft comparison, results and spending charts, health check and backups, getting-started checklist, activity search, glossary tips, larger text
-- [x] Version 0.4: smarter scoring (opportunity, coverage, SQP), free fixes, half-price mode, parallel checks, draft reuse, editor, Downloads watcher, Business Reports, export, alerts, read-only SP-API foundation
+- [x] Version 0.1 (phase 1, offline brain): intake, seed terms, importers, relevance, scoring, intent groups, brand-first writer with 3 variants, rule checker with repair ladder, Opus review, approval, version and metrics logs, cross-product check, resume after restart, $100 hard cap, Windows scheduled task
+- [x] Version 0.2: control panel with live activity, progress and spending bars, first-start key setup in Windows Credential Manager, settings, drafts and approval, sandboxed worker
 - [x] Version 0.3: automation switches (auto mode) and the Agent page (jobs, models, costs)
-- [x] Control panel (version 0.2): live activity, progress and spending bars, first-start key setup in Windows Credential Manager, settings, drafts and approval, sandboxed worker
+- [x] Version 0.4: smarter scoring (opportunity, coverage, SQP), free fixes, half-price mode, parallel checks, draft reuse, editor, Downloads watcher, Business Reports, export, alerts, read-only SP-API foundation
+- [x] Version 0.5: test bench, misleading-keyword guard, second opinion, keyword explorer with pins and blocks, file check, quality alarms, phone preview, coverage grid, draft comparison, results and spending charts, health check and backups, getting-started checklist, activity search, glossary tips, larger text
 - [ ] Gap: Reddit is blocked in the research environment; non-English firsthand posts with numbers are scarce
 - [ ] Phase 3: SP-API read-only (Top Search Terms, SQP, Product Type Definitions limits, weekly scorecard)
 - [ ] Phase 4: publish approved listings through the Listings Items API (outbox already in the ledger)

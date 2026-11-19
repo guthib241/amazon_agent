@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 from conftest import CARD, SAMPLES
 
-from amazon_agent.ledger import Ledger
 from amazon_agent.llm import LLM
 from amazon_agent.pipeline import run_all
 from amazon_agent.ui.server import AgentUI
@@ -27,6 +26,7 @@ def ui(tmp_path):
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
     yield app
+    app._stop.set()              # live streams end before the ledger closes (as serve() does)
     httpd.shutdown()
     httpd.server_close()
     app.ledger.close()
@@ -375,3 +375,18 @@ def test_downloads_folder_is_sorted_or_sent_to_inbox(ui, tmp_path):
     assert call(ui, "/api/inbox", "POST", {"id": inbox[0]["id"], "slug": other})[0] == 200
     assert (ui.settings().products_dir / other / "raw" / "top_search_terms" / "tst_download.csv").exists()
     assert js(call(ui, "/api/state"))["inbox"] == []
+
+
+def test_inbox_choice_while_the_inbox_is_busy_gives_a_plain_message(ui, monkeypatch):
+    # resolve() gives up with InboxBusy if the inbox files stay locked; the seller sees a "try again" message,
+    # not a 500 "Something went wrong".
+    import amazon_agent.ui.server as server
+    from amazon_agent.inbox import InboxBusy
+
+    def busy(*a, **k):
+        raise InboxBusy("The agent is updating your Downloads inbox right now. Please try again in a moment.")
+
+    monkeypatch.setattr(server, "watch_resolve", busy)
+    status, _, body = call(ui, "/api/inbox", "POST", {"id": "abc", "slug": None})
+    assert status == 409
+    assert "try again in a moment" in json.loads(body.decode())["error"]

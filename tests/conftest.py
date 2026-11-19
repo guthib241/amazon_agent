@@ -1,7 +1,11 @@
+import os
 import sys
 from pathlib import Path
 
 import pytest
+
+# On Windows a real message box would wait for a click that never comes and hang the test run.
+os.environ.setdefault("AMAZON_AGENT_NO_MESSAGEBOX", "1")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))

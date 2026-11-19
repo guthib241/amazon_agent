@@ -32,3 +32,6 @@ venv/
 # os
 .DS_Store
 Thumbs.db
+
+# installer builds (installer/build.sh)
+dist/

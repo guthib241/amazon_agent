@@ -9,6 +9,14 @@ Security:
   never sent back to the browser (only a masked version).
 - This process is network-guarded too: it can only reach api.anthropic.com. The work itself runs in a
   separate sandboxed worker process.
+
+Running it:
+- "agent.bat ui" (Start amazon_agent.bat): in a console window that stays open, opens your default browser.
+- "agent.bat app" (the amazon_agent shortcut): app_launcher.py starts "ui --quit-when-idle" in the background and
+  opens it in its own window. That one closes by itself a few minutes after the last window was closed (never while
+  a run is going).
+- One control panel per data folder (state/ui.lock). While it runs it leaves a note with its link in
+  state/ui_session.json, so a second start opens the running one instead. POST /api/shutdown closes it.
 """
 
 from __future__ import annotations
@@ -20,6 +28,7 @@ import os
 import platform
 import re
 import secrets
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -31,9 +40,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from .. import __version__, activity, ai_tasks, config, keystore, sandbox
+from .. import __version__, activity, ai_tasks, app_launcher, config, keystore, sandbox
 from ..config import ConfigError, HARD_CEILING_USD, Settings, load_settings, model_choices, save_ui_settings
-from ..fsutil import atomic_write_bytes, atomic_write_json, atomic_write_text, read_csv_dicts, read_json, sha256_file
+from ..fsutil import AlreadyRunning, SingleInstanceLock, atomic_write_bytes, atomic_write_json, atomic_write_text, \
+    read_csv_dicts, read_json, sha256_file
 from ..keywords.importers import SUPPORTED, raw_files
 from ..ledger import RESTORE_SUFFIX, BudgetExceeded, DamagedCopy, Ledger
 from ..inbox import InboxBusy, read_inbox
@@ -53,6 +63,10 @@ from ..stores import LANGUAGE_NAMES, STORES, UnknownStore, find_store, rules_for
 log = get_logger("ui")
 STATIC = Path(__file__).resolve().parent / "static"
 IS_WINDOWS = platform.system() == "Windows"
+# Windows: a socket with SO_REUSEADDR can bind a port another program is already listening on (which of the two then
+# gets each connection is not defined). Python's HTTP server sets that option, so on Windows the control panel's
+# port is taken exclusively instead: a port in use then fails to bind and make_server() picks a free one.
+EXCLUSIVE_ADDR_OPT = getattr(socket, "SO_EXCLUSIVEADDRUSE", ~socket.SO_REUSEADDR) if IS_WINDOWS else None
 MAX_UPLOAD = 50 * 1024 * 1024
 MAX_DRAIN = 200 * 1024 * 1024       # a refused upload is read and thrown away up to this size, then cut off
 FILE_KINDS = {"poe": "Product Opportunity Explorer", "top_search_terms": "Top Search Terms",
@@ -187,7 +201,9 @@ def _restore_text(data_dir: Path, skipped: list[str]) -> str:
     """RESTORE.txt inside every backup."""
     text = (
         "How to restore this backup\n\n"
-        "1. Close amazon_agent (close its window) and make sure no run is going.\n"
+        "1. Close amazon_agent and make sure no run is going: close its window, then wait 3 minutes (it closes\n"
+        "   by itself when no window is open). If you started it with Start amazon_agent.bat, close that\n"
+        "   command window instead.\n"
         f"2. In the folder {Path(data_dir) / 'state'}, delete ledger.sqlite-wal and ledger.sqlite-shm if they are\n"
         "   there. They belong to the progress database you are replacing; if they stay, they can undo the\n"
         "   restore or damage the database. (If you forget, the agent removes them itself on its next start.)\n"
@@ -238,6 +254,13 @@ class AgentUI:
         self._backup_lock = threading.Lock()            # one backup at a time
         self._mappings_lock = threading.Lock()          # raw/.mappings.json is read, changed and saved whole
         self._approve_lock = threading.Lock()           # one approval at a time, so a repeat is noticed
+        # Closing when no page is open (--quit-when-idle), and on request (POST /api/shutdown)
+        self._pages_lock = threading.Lock()
+        self._pages = 0                                 # open live streams (/api/stream): one per open page
+        self._last_seen = time.monotonic()              # last request, or last moment a page or a run was open
+        self._closing = False
+        self.close_reason: str | None = None
+        self._session_dir: Path | None = None           # where this control panel's note was written
 
     # ------------------------------------------------------------ helpers
     def settings(self, **overrides) -> Settings:
@@ -1294,8 +1317,9 @@ class AgentUI:
                         # must never lower the AI spending the limits count. Lock files are held (and on Windows
                         # locked against reading) while a run or a Downloads check is going.
                         # RESTORE.txt left by unzipping an earlier backup: this backup gets its own (below).
+                        # The control panel's note (its link for this start only) is no use in a backup.
                         if rel.startswith("state/ledger.sqlite") or name.endswith((".tmp", ".lock")) or \
-                                name == "STOP" or rel == "RESTORE.txt":
+                                name == "STOP" or rel in ("RESTORE.txt", "state/" + app_launcher.SESSION_NAME):
                             continue
                         try:
                             z.write(Path(root) / name, rel)
@@ -1588,16 +1612,110 @@ class AgentUI:
     def make_server(self, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
         handler = _make_handler(self)
         try:
-            httpd = ThreadingHTTPServer((host, port), handler)
-        except OSError:
-            httpd = ThreadingHTTPServer((host, 0), handler)
-        httpd.daemon_threads = True
+            httpd = AgentHTTPServer((host, port), handler)
+        except OSError:                      # the port is in use (or not allowed): any free one
+            httpd = AgentHTTPServer((host, 0), handler)
         self.httpd = httpd
         self.port = httpd.server_address[1]
         return httpd
 
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}/?t={self.token}"
+
+    # ------------------------------------------------------------ open pages, closing
+    def touch(self) -> None:
+        """Someone is using the control panel (any request): the idle clock starts again."""
+        with self._pages_lock:
+            self._last_seen = time.monotonic()
+
+    def page_opened(self) -> None:
+        with self._pages_lock:
+            self._pages += 1
+            self._last_seen = time.monotonic()
+
+    def page_closed(self) -> None:
+        with self._pages_lock:
+            self._pages = max(0, self._pages - 1)
+            self._last_seen = time.monotonic()
+
+    def open_pages(self) -> int:
+        with self._pages_lock:
+            return self._pages
+
+    def run_going(self) -> bool:
+        """A run (or the test bench) is working right now: started here, or by the schedule or agent.bat."""
+        if self.worker_alive():
+            return True
+        try:
+            return bool(self.ledger.live_run())
+        except Exception as exc:          # closed while shutting down: nothing to wait for; else be careful
+            return not _ledger_closed(exc)
+
+    def idle_check(self, idle_s: float) -> bool:
+        """True when no page has been open for idle_s seconds and no run is going (then it is time to close)."""
+        with self._pages_lock:
+            pages, last = self._pages, self._last_seen
+        if pages or time.monotonic() - last < idle_s:
+            return False
+        if self.run_going():
+            self.touch()                  # the idle time counts again from the end of the run
+            return False
+        return True
+
+    def idle_loop(self, idle_s: float = app_launcher.IDLE_TIMEOUT_S, check_s: float | None = None) -> None:
+        """--quit-when-idle: close the control panel once no page has been open for idle_s seconds."""
+        check_s = check_s if check_s is not None else max(0.1, min(5.0, idle_s / 4))
+        while not self._stop.wait(check_s):
+            try:
+                if self.idle_check(idle_s):
+                    self.request_shutdown(f"no amazon_agent window open for {app_launcher.duration_text(idle_s)}")
+                    return
+            except Exception as exc:      # never let the idle watch end the control panel by mistake
+                log.warning("idle check: %s", exc)
+
+    def request_shutdown(self, reason: str) -> bool:
+        """Close the control panel the same way as Ctrl+C: the server loop ends, then run_server() cleans up (live
+        streams and watchers stop, the server and the ledger close, the note is removed). False if already closing."""
+        with self._pages_lock:
+            if self._closing:
+                return False
+            self._closing = True
+            self.close_reason = reason
+        log.info("control panel closing: %s", reason)
+        httpd = self.httpd
+        if httpd is not None:     # from another thread: shutdown() waits for serve_forever() to return
+            threading.Thread(target=httpd.shutdown, name="ui-shutdown", daemon=True).start()
+        return True
+
+    def write_session(self) -> None:
+        """The note a launcher reads to find this control panel (written once it is listening)."""
+        data_dir = self.settings().data_dir
+        try:
+            app_launcher.write_session(data_dir, pid=os.getpid(), port=self.port, url=self.url(),
+                                       root=str(self.root or config.ROOT))
+            self._session_dir = data_dir
+        except OSError as exc:
+            log.warning("could not write the control panel note: %s", exc)
+
+    def remove_session(self) -> None:
+        if self._session_dir is not None:
+            try:
+                app_launcher.remove_session(self._session_dir, pid=os.getpid(), url=self.url())
+            except OSError as exc:
+                log.warning("could not remove the control panel note: %s", exc)
+            self._session_dir = None
+
+
+class AgentHTTPServer(ThreadingHTTPServer):
+    """The control panel's server: one thread per request, and (on Windows) its port taken exclusively."""
+
+    daemon_threads = True
+
+    def server_bind(self):
+        if EXCLUSIVE_ADDR_OPT is not None:
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, EXCLUSIVE_ADDR_OPT, 1)
+        super().server_bind()
 
 
 def _make_handler(app: AgentUI):
@@ -1707,18 +1825,22 @@ def _make_handler(app: AgentUI):
         # ---------------- GET
         def do_GET(self):
             if not self._host_ok():
-                return self._text(403, "Open the agent from the link in its window.")
+                return self._text(403, OPEN_AGAIN)
             url = urlparse(self.path)
             q = parse_qs(url.query)
+            # The idle clock (--quit-when-idle) restarts only for this start's link and pages that have its key:
+            # a tab left open from an earlier start keeps retrying, and must not keep this control panel open.
             if url.path == "/" and q.get("t"):
                 if secrets.compare_digest(q["t"][0], app.token):
+                    app.touch()              # the launcher's check, then its window: the window has time to connect
                     self._headers(303, "text/plain", {
                         "Location": "/",
                         "Set-Cookie": f"agent_token={app.token}; HttpOnly; SameSite=Strict; Path=/"})
                     return
-                return self._text(403, "This link is from an older start. Use the link in the agent window.")
+                return self._text(403, "This link is from an older start of amazon_agent. " + OPEN_AGAIN)
             if not self._authed():
                 return self._text(401, LOCKED_PAGE, "text/html; charset=utf-8")
+            app.touch()
             self._started = False
             try:
                 if url.path in ("/", "/index.html"):
@@ -1812,6 +1934,7 @@ def _make_handler(app: AgentUI):
             self.close_connection = True
             # From here on nothing may be answered as JSON: any problem just ends the stream (the page
             # reconnects by itself and then gets a normal answer).
+            app.page_opened()               # an open page: --quit-when-idle waits while one is
             try:
                 last_id = after
                 for r in tail:
@@ -1843,6 +1966,8 @@ def _make_handler(app: AgentUI):
             except Exception as exc:
                 if not (app._stop.is_set() or _ledger_closed(exc)):   # quiet while the app shuts down
                     log.exception("live stream stopped")
+            finally:
+                app.page_closed()
 
         def _event(self, name: str, data) -> None:
             payload = json.dumps(data, ensure_ascii=False, default=str)
@@ -1853,12 +1978,21 @@ def _make_handler(app: AgentUI):
             if not self._host_ok():
                 return self._text(403, "Forbidden.")
             if not self._authed() or self.headers.get("X-Agent") != "1":
-                return self._json(401, {"error": "Open the agent from the link in its window."})
+                return self._json(401, {"error": "This page is from an older start of amazon_agent. " + OPEN_AGAIN})
+            app.touch()
             url = urlparse(self.path)
             q = parse_qs(url.query)
             p = url.path
             self._started = False
             try:
+                if p == "/api/shutdown":
+                    self._json_body()
+                    if app.run_going():
+                        raise ApiError(409, "A run is going right now, so amazon_agent stays open. Try again when "
+                                            "the run has finished.", code="run_going")
+                    self._json(200, {"ok": True})
+                    app.request_shutdown("asked to close")
+                    return
                 if p == "/api/run":
                     return self._json(200, app.start_run(_text_value(self._json_body(), "product") or None))
                 if p == "/api/pause":
@@ -1940,38 +2074,89 @@ def _make_handler(app: AgentUI):
     return Handler
 
 
+OPEN_AGAIN = "Open amazon_agent again from its shortcut (or Start amazon_agent.bat) to get a fresh link."
 LOCKED_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>amazon_agent</title>
 <style>body{background:#141413;color:#f3f1ea;font:15px/1.6 'Segoe UI',system-ui,sans-serif;display:grid;
 place-items:center;height:100vh;margin:0}main{max-width:30rem;padding:2rem}h1{font:400 1.6rem 'Palatino Linotype',
 Palatino,Georgia,serif}</style></head><body><main><h1>Open the agent from its window</h1>
-<p>For safety, this page only opens with the link shown in the amazon_agent window on this PC.
-Double-click <b>Start amazon_agent.bat</b> to get a fresh link.</p></main></body></html>"""
+<p>For safety, this page only opens with the link amazon_agent gives it on this PC.
+Open <b>amazon_agent</b> from its desktop or Start menu shortcut (or double-click <b>Start amazon_agent.bat</b>)
+to get a fresh link.</p></main></body></html>"""
 
 
-def serve(root: Path | None = None, port: int = 8765, open_browser: bool = True) -> None:
+def _now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def run_server(app: AgentUI, httpd: ThreadingHTTPServer, *, open_browser: bool = False, quit_when_idle: bool = False,
+               idle_timeout_s: float = app_launcher.IDLE_TIMEOUT_S) -> None:
+    """Serve until closed: Ctrl+C, POST /api/shutdown, or (quit_when_idle) no page open for idle_timeout_s seconds
+    while no run is going. Then close cleanly, always the same way: live streams and the downloads watcher stop, the
+    server closes, then the ledger, and the note in state/ui_session.json is removed."""
     import webbrowser
 
-    app = AgentUI(root=root)
-    httpd = app.make_server(port=port)
-    s = app.settings()
-    from ..spapi import load_credentials, sandbox_hosts
-
-    extra = sandbox_hosts(s.spapi_region) if load_credentials(s.spapi_region) else set()
-    sandbox.install(data_dir=s.data_dir, network=True, files=True, programs=False, extra_hosts=extra)
     url = app.url()
-    print("amazon_agent is running on this PC only.")
-    print(f"Open: {url}")
-    print("Keep this window open while you use the agent. Closing it stops the screen; a run already going continues.")
-    threading.Thread(target=app.watch_loop, name="downloads-watcher", daemon=True).start()
-    if open_browser:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
-        httpd.serve_forever(poll_interval=0.5)
-    except KeyboardInterrupt:
-        pass
+        app.write_session()                  # listening already (make_server), so a launcher can use it at once
+        if quit_when_idle:
+            print(f"{_now()} amazon_agent control panel running on this PC only "
+                  f"(port {app.port}, process {os.getpid()}).")
+            print(f"It closes by itself {app_launcher.duration_text(idle_timeout_s)} after the last amazon_agent "
+                  "window is closed (never while a run is going).")
+            threading.Thread(target=app.idle_loop, args=(idle_timeout_s,), name="idle-watch", daemon=True).start()
+        else:
+            print("amazon_agent is running on this PC only.")
+            print(f"Open: {url}")
+            print("Keep this window open while you use the agent. Closing it stops the screen; "
+                  "a run already going continues.")
+        threading.Thread(target=app.watch_loop, name="downloads-watcher", daemon=True).start()
+        if open_browser:
+            threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+        try:
+            httpd.serve_forever(poll_interval=0.5)
+        except KeyboardInterrupt:
+            pass
     finally:
         app._stop.set()                      # live streams and the downloads watcher end first...
         if app._auto_timer is not None:
             app._auto_timer.cancel()
         httpd.server_close()
         app.ledger.close()                   # ...then the ledger closes
+        app.remove_session()
+        if app.close_reason:
+            print(f"{_now()} Closed: {app.close_reason}.")
+
+
+def serve(root: Path | None = None, port: int = 8765, open_browser: bool = True, quit_when_idle: bool = False,
+          idle_timeout_s: float = app_launcher.IDLE_TIMEOUT_S) -> None:
+    """The control panel. One per data folder: if one is running already, its link is shown (and opened) instead."""
+    import webbrowser
+
+    s = load_settings(root=root)
+    s.ensure_dirs()
+    lock = SingleInstanceLock(app_launcher.lock_path(s.data_dir))
+    try:
+        lock.__enter__()
+    except AlreadyRunning:
+        note = app_launcher.live_session(s.data_dir, remove_stale=False)
+        if note is None:
+            raise AlreadyRunning("The amazon_agent control panel is already running for this data folder (it may "
+                                 "be starting or closing). Wait a few seconds and try again.") from None
+        print("The amazon_agent control panel is already open on this PC.")
+        print(f"Open: {note['url']}")
+        if open_browser:
+            webbrowser.open(note["url"])
+        return
+    try:
+        app = AgentUI(root=root)
+        httpd = app.make_server(port=port)
+        s = app.settings()
+        from ..spapi import load_credentials, sandbox_hosts
+
+        extra = sandbox_hosts(s.spapi_region) if load_credentials(s.spapi_region) else set()
+        # Programs stay allowed here: this process starts the worker and the Windows scheduled task.
+        sandbox.install(data_dir=s.data_dir, network=True, files=True, programs=False, extra_hosts=extra)
+        run_server(app, httpd, open_browser=open_browser, quit_when_idle=quit_when_idle,
+                   idle_timeout_s=idle_timeout_s)
+    finally:
+        lock.__exit__(None, None, None)

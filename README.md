@@ -31,16 +31,43 @@ Full plan: `docs/plan.md`.
 
 ## Use it on your Windows PC
 
+### Install on Windows (easiest)
+
+1. Get **`amazon_agent-Setup-<version>.exe`** and double-click it. (On GitHub it is attached to every "Windows" check run: **Actions** tab, open the latest "Windows" run, **Artifacts**, `amazon_agent-Setup`. GitHub keeps it for 7 days; `installer/build.sh` builds a new one.)
+2. If Windows SmartScreen says **"Windows protected your PC"**, click **More info**, then **Run anyway**. The installer isn't code-signed, so Windows doesn't recognise it yet.
+   If Windows 11 says **"Smart App Control blocked an app that may be unsafe"** instead, there is no button to go on: Smart App Control only lets code-signed installers run. On that PC, use **Install by hand** below, or ask whoever builds the Setup for you for a code-signed one.
+3. Click **Next** through the steps. Leave **Run the agent every night (recommended)** ticked if you want the agent to work overnight. Setup needs the internet for a few minutes.
+4. At the end, amazon_agent opens in its own window. Next time, open it from the **Start menu** or the **amazon_agent** icon on your desktop. When you close the window, the agent stops by itself 3 minutes later (never in the middle of a run).
+
+What Setup installs, and where:
+
+- Everything goes in `%LOCALAPPDATA%\Programs\amazon_agent`, for your Windows user only (no admin rights needed): the agent, its private Python (`.venv`), your `data` folder and your `.env` settings. You can choose another folder, but it must be inside your own Windows user folder, where other users of the PC can't change it.
+- Python 3.13 from python.org, for your user only, but only if your PC doesn't already have Python 3.11 or newer (a Python from the Microsoft Store doesn't count: Setup can't use it). Setup checks the download's SHA-256 fingerprint before running it.
+- The Python packages the agent needs, from PyPI (the official Python package site).
+- Shortcuts in the Start menu and on the desktop, and, if ticked, the nightly Windows scheduled task "amazon_agent".
+- Setup's own log: `data\logs\install.log` in that folder.
+
+**Update:** run the newer `amazon_agent-Setup-<version>.exe`. It closes amazon_agent if it is open (if a run is going, it asks you to wait) and keeps your products, drafts, settings and API key. The nightly-run box shows whether the nightly run is on now: leave it as it is to keep your choice and your time, or change it.
+
+**Uninstall:** Windows **Settings > Apps**, then **amazon_agent > Uninstall**. It asks whether to delete your data folder and settings too (the suggested answer is No, which keeps them; installing amazon_agent again in the same folder picks them up). Your API key stays in Windows Credential Manager: to remove it, open the app first and remove the key in **Settings**.
+
+Building the Setup file yourself: see `installer/README.md`.
+
+### Install by hand (for developers)
+
 1. Install Python 3.11+ from python.org (tick "Add python.exe to PATH").
 2. Download this repository and double-click `scripts\setup_windows.bat` once.
 3. Double-click **`Start amazon_agent.bat`**. Your browser opens the control panel (it runs on this PC only).
-4. The first time, paste your Anthropic API key. The app tests it and keeps it in **Windows Credential Manager**. Keep **auto-reload off** in the Claude Console.
-5. Click **New product**: brand, store (the agent never guesses it), language, then your notes. Check every field and save.
-6. Confirm the seed search terms, then download the Product Opportunity Explorer and Top Search Terms files from Seller Central. Drop them on the **Keyword files** tab.
-7. Click **Run now** and watch each step in **Activity**. When the drafts are ready, open **Drafts**, approve one, paste it into Seller Central yourself, then mark it as published on **History**.
-8. Optional: **Settings > Schedule** runs the agent every night and after you log on, and catches up on missed runs.
 
-Everything also works from the command line: `agent.bat new | run | status | approve | budget | bench | pause | resume | doctor` (`agent.bat` alone lists every command).
+### First steps
+
+1. The first time, paste your Anthropic API key. The app tests it and keeps it in **Windows Credential Manager**. Keep **auto-reload off** in the Claude Console.
+2. Click **New product**: brand, store (the agent never guesses it), language, then your notes. Check every field and save.
+3. Confirm the seed search terms, then download the Product Opportunity Explorer and Top Search Terms files from Seller Central. Drop them on the **Keyword files** tab.
+4. Click **Run now** and watch each step in **Activity**. When the drafts are ready, open **Drafts**, approve one, paste it into Seller Central yourself, then mark it as published on **History**.
+5. Optional: **Settings > Schedule** runs the agent every night and after you log on, and catches up on missed runs.
+
+Everything also works from the command line: `agent.bat new | run | status | approve | budget | bench | pause | resume | doctor | app` (`agent.bat` alone lists every command; `agent.bat app` opens the control panel in its own window, like the shortcut). After Setup, open **amazon_agent (command window)** from the Start menu to type these.
 
 The agent runs from this folder: the setup script puts a private Python in `.venv` here, and `agent.bat`, `Start amazon_agent.bat` and the scheduled task use it. `agent.bat` works from any folder you are in. The agent finds its `data` folder, `.env` and `scripts` next to its own code, so installing it somewhere else with `pip install .` isn't supported.
 
@@ -89,7 +116,7 @@ Settings > Health and backups > **Make a backup** writes `data/backups/backup_<d
 
 To restore a backup:
 
-1. Close the agent (close its window) and make sure no run is going.
+1. Close the agent (close its window, then wait 3 minutes: it stops by itself when no window is open) and make sure no run is going.
 2. In `data/state`, delete `ledger.sqlite-wal` and `ledger.sqlite-shm` if they are there. They belong to the progress database you are replacing; left in place, they can undo the restore or damage the database. Don't skip this step: for a backup made by an earlier version of the agent, nothing else removes them. (Backups made by this version also carry a note that lets the agent remove them the first time it starts after the restore.)
 3. Unzip the backup into your `data` folder, replacing the files there.
 4. Start the agent again. The activity feed says "Restored your progress from backup_<date>.zip".
@@ -124,8 +151,10 @@ amazon_agent/                  this folder: run the agent from here
 ├── README.md, CLAUDE.md, .env.example, requirements.txt, pyproject.toml
 ├── Start amazon_agent.bat     double-click: opens the control panel
 ├── agent.bat                  shortcut: agent.bat <command>
+├── launch_app.pyw             what the Start-menu and desktop shortcuts open: the app window
 ├── amazon_agent/              the agent (Python package)
 │   ├── cli.py                 commands
+│   ├── app_launcher.py        opens the control panel in its own window, starting it in the background
 │   ├── ui/                    control panel: local server + page (no outside code)
 │   ├── activity.py            plain-language live feed (written by code, no AI cost)
 │   ├── sandbox.py             worker guard rails: network, files, programs
@@ -149,6 +178,7 @@ amazon_agent/                  this folder: run the agent from here
 │   ├── bench.py               test bench: sample searches with known answers
 │   ├── listing/               rule checker, free fixes, writer + repair ladder, export, approval and logs
 │   └── crossproduct.py        your own products competing for one keyword
+├── installer/                 Windows Setup (amazon_agent-Setup-<version>.exe): build.sh, amazon_agent.nsi, install.ps1
 ├── scripts/                   Windows setup and scheduled task
 ├── config/                    store_overrides.example.yaml
 ├── tests/                     tests with a fake AI model (pytest)
@@ -175,6 +205,7 @@ amazon_agent/                  this folder: run the agent from here
 - [x] Version 0.3: automation switches (auto mode) and the Agent page (jobs, models, costs)
 - [x] Version 0.4: smarter scoring (opportunity, coverage, SQP), free fixes, half-price mode, parallel checks, draft reuse, editor, Downloads watcher, Business Reports, export, alerts, read-only SP-API foundation
 - [x] Version 0.5: test bench, misleading-keyword guard, second opinion, keyword explorer with pins and blocks, file check, quality alarms, phone preview, coverage grid, draft comparison, results and spending charts, health check and backups, getting-started checklist, activity search, glossary tips, larger text
+- [x] Windows Setup: one file installs Python, the packages, shortcuts and the nightly run; the app opens in its own window
 - [ ] Gap: Reddit is blocked in the research environment; non-English firsthand posts with numbers are scarce
 - [ ] Phase 3: SP-API read-only (Top Search Terms, SQP, Product Type Definitions limits, weekly scorecard)
 - [ ] Phase 4: publish approved listings through the Listings Items API (outbox already in the ledger)

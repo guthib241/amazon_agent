@@ -34,14 +34,16 @@ def test_threads_writing_one_file_never_mix_or_fail(tmp_path):
             errors.append(repr(exc))
 
     def reader():
+        # Reads the way the agent does (fsutil.read_json). On Windows a plain open() during a swap can be refused
+        # for a moment (PermissionError); the agent's reader waits that out, so any error here is a failure.
         start.wait()
         while not done.is_set():
             try:
-                data = json.loads(target.read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                continue
-            except ValueError as exc:
+                data = fsutil.read_json(target, None)
+            except Exception as exc:  # noqa: BLE001 - any error is a failure here
                 bad_reads.append(repr(exc))
+                continue
+            if data is None:
                 continue
             if data not in payloads:
                 bad_reads.append("mixed content")

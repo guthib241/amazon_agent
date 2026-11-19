@@ -1,0 +1,343 @@
+# Checks amazon_agent on a real Windows PC (GitHub's windows-latest runner), since nothing Windows-specific can be
+# tested in a Linux checkout:
+#   tests-windows       the whole test suite on Windows (file locks, paths, msvcrt locking, os.replace retries...)
+#   scripts-windows     the developer path: scripts\setup_windows.ps1, agent.bat, the nightly scheduled task scripts
+#   build-installer     builds Setup.exe on Linux with NSIS (installer/build.sh), as a release would
+#   installer-windows   the real Setup.exe end to end (installer\ci_smoke_test.ps1): install, open the control panel,
+#                       update over the top, uninstall; once with the PC's own Python, once downloading python.org's
+#
+# The repository is private, so Windows minutes count double: jobs have short time limits, pip downloads are cached,
+# and a newer push to the same branch cancels the older run.
+name: Windows
+
+on:
+  push:
+    branches: [main, "claude/**"]
+    paths:
+      - "amazon_agent/**"
+      - "tests/**"
+      - "scripts/**"
+      - "installer/**"
+      - "launch_app.pyw"
+      - "agent.bat"
+      - "Start amazon_agent.bat"
+      - "requirements.txt"
+      - "pyproject.toml"
+      - ".env.example"
+      - "config/**"
+      - "data/templates/**"
+      - ".gitattributes"
+      - ".github/workflows/windows.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "amazon_agent/**"
+      - "tests/**"
+      - "scripts/**"
+      - "installer/**"
+      - "launch_app.pyw"
+      - "agent.bat"
+      - "Start amazon_agent.bat"
+      - "requirements.txt"
+      - "pyproject.toml"
+      - ".env.example"
+      - "config/**"
+      - "data/templates/**"
+      - ".gitattributes"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Nobody can click OK on a message box on GitHub's machines: it would wait until the job's time limit.
+  AMAZON_AGENT_NO_MESSAGEBOX: "1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      # Files as committed (and as Setup ships them): LF, except where .gitattributes asks for CRLF.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install the packages
+        run: python -m pip install --disable-pip-version-check -r requirements.txt pytest pytest-timeout
+
+      - name: Run the test suite
+        # A stuck test fails after 5 minutes with its name and stack instead of using up the job's time.
+        run: python -m pytest -q -p no:cacheprovider -ra --timeout=300
+
+  scripts-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      # scripts\setup_windows.ps1 needs Python 3.11 or newer on the PC.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: scripts\setup_windows.ps1 (makes .venv, installs the packages, makes .env)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\setup_windows.ps1
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Write-Host "::error title=setup_windows.ps1::scripts\setup_windows.ps1 failed with exit code $code (its messages are above)."
+            exit 1
+          }
+          $missing = @('.venv\Scripts\python.exe', '.venv\Scripts\pythonw.exe', '.env') | Where-Object { -not (Test-Path -LiteralPath $_) }
+          if ($missing) {
+            Write-Host "::error title=setup_windows.ps1::scripts\setup_windows.ps1 finished, but these are missing: $($missing -join ', ')"
+            exit 1
+          }
+          Write-Host "setup_windows.ps1 finished with exit code 0 and made .venv and .env."
+          exit 0
+
+      - name: agent.bat doctor and agent.bat --help
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $failed = $false
+          $out = & .\agent.bat doctor 2>&1 | ForEach-Object { "$_" }
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if (($code -ne 0 -and $code -ne 1) -or ($out -join "`n") -match 'Traceback \(most recent call last\)') {
+            Write-Host "::error title=agent.bat doctor::agent.bat doctor crashed or failed (exit code $code; 0 or 1 without a traceback is expected)."
+            $failed = $true
+          }
+          $out = & .\agent.bat --help 2>&1 | ForEach-Object { "$_" }
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0 -or ($out -join "`n") -notmatch '\bapp\b') {
+            Write-Host "::error title=agent.bat --help::agent.bat --help failed (exit code $code) or doesn't list the 'app' command."
+            $failed = $true
+          }
+          if ($failed) { exit 1 }
+          exit 0
+
+      - name: agent.bat app --no-window, then app --stop (started from another folder)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $session = Join-Path $env:GITHUB_WORKSPACE 'data\state\ui_session.json'
+          $agent = Join-Path $env:GITHUB_WORKSPACE 'agent.bat'
+          $failed = $false
+          Push-Location $env:RUNNER_TEMP
+          try {
+            $out = & $agent app --no-window 2>&1 | ForEach-Object { "$_" }
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            if ($code -ne 0 -or ($out -join "`n") -notmatch 'http://127\.0\.0\.1:[0-9]+/\?t=') {
+              Write-Host "::error title=agent.bat app::'agent.bat app --no-window' failed (exit code $code) or printed no link."
+              $failed = $true
+            } elseif (-not (Test-Path -LiteralPath $session)) {
+              Write-Host "::error title=agent.bat app::The control panel started, but data\state\ui_session.json is missing."
+              $failed = $true
+            }
+            $out = & $agent app --stop 2>&1 | ForEach-Object { "$_" }
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            if ($code -ne 0) {
+              Write-Host "::error title=agent.bat app --stop::'agent.bat app --stop' answered $code (0 expected)."
+              $failed = $true
+            }
+            $deadline = (Get-Date).AddSeconds(15)
+            while ((Test-Path -LiteralPath $session) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+            if (Test-Path -LiteralPath $session) {
+              Write-Host "::error title=agent.bat app --stop::data\state\ui_session.json is still there 15 seconds after 'app --stop'."
+              $failed = $true
+            }
+          } finally {
+            Pop-Location
+            Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue |
+              Where-Object { $_.CommandLine -and $_.CommandLine.Contains('amazon_agent ui --no-browser') } |
+              ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+          }
+          if ($failed) { exit 1 }
+          exit 0
+
+      - name: Nightly scheduled task (scripts\install_windows_task.ps1, then schtasks /Query)
+        id: task
+        run: |
+          $ErrorActionPreference = 'Continue'
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\install_windows_task.ps1
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Write-Host "::error title=Scheduled task::scripts\install_windows_task.ps1 couldn't register the task 'amazon_agent' (exit code $code; the error is above). It may be a limit of the GitHub runner rather than of the script, but it needs a look."
+            exit 1
+          }
+          schtasks.exe /Query /TN amazon_agent /V /FO LIST
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error title=Scheduled task::install_windows_task.ps1 said it worked, but 'schtasks /Query /TN amazon_agent' doesn't find the task."
+            exit 1
+          }
+          $action = @((Get-ScheduledTask -TaskName amazon_agent).Actions)[0]
+          Write-Host "The task runs: $($action.Execute) $($action.Arguments)  (in $($action.WorkingDirectory))"
+          exit 0
+
+      - name: Remove the scheduled task (scripts\uninstall_windows_task.ps1)
+        if: ${{ always() && (steps.task.outcome == 'success' || steps.task.outcome == 'failure') }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\uninstall_windows_task.ps1
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Write-Host "::error title=Scheduled task::scripts\uninstall_windows_task.ps1 failed with exit code $code."
+            exit 1
+          }
+          schtasks.exe /Query /TN amazon_agent 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "::error title=Scheduled task::The task 'amazon_agent' is still there after uninstall_windows_task.ps1."
+            exit 1
+          }
+          Write-Host "The scheduled task 'amazon_agent' is removed."
+          exit 0
+
+  build-installer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install NSIS
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nsis
+
+      - name: Build Setup.exe (installer/build.sh)
+        run: bash installer/build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amazon_agent-Setup
+          path: dist/*.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  installer-windows:
+    needs: build-installer
+    runs-on: windows-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        # auto: the PC already has Python 3.13. download: Setup must install python.org's pinned Python ([I-8]);
+        # the runner has Pythons of its own, so the test passes /PYTHON=download to force it, and the runner's own
+        # Python 3.13 is removed first (see below).
+        python: [auto, download]
+    steps:
+      # Only the smoke test is needed from the repository: the agent itself comes from Setup.exe.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: installer
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: amazon_agent-Setup
+          path: dist
+
+      - name: Python 3.13 already on the PC
+        if: ${{ matrix.python == 'auto' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # The runner already has python.org's Python 3.13 installed for all users (setup-python's tool cache), and
+      # python.org's installer won't add the same Python 3.13 for one user next to it: Setup would then go on with
+      # the runner's Python, and the per-user download ([I-8]) would go untested. So this leg removes it first, like a
+      # PC without Python 3.13 (the runner is thrown away afterwards). If that doesn't work, the smoke test says so in
+      # a note instead of failing.
+      - name: Remove the runner's own Python 3.13 (download leg)
+        if: ${{ matrix.python == 'download' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Continue'
+          function Get-Python313 {
+            $views = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')
+            foreach ($view in $views) {
+              foreach ($k in @(Get-ChildItem -LiteralPath $view -ErrorAction SilentlyContinue)) {
+                $name = "$($k.GetValue('DisplayName'))"
+                if ($name -match '^Python 3\.13\.[0-9]+ .*\(64-bit\)$') {
+                  [pscustomobject]@{ Name = $name; Key = $k.PSPath; Id = $k.PSChildName; Bundle = [bool]$k.GetValue('BundleUpgradeCode'); Cache = "$($k.GetValue('BundleCachePath'))" }
+                }
+              }
+            }
+          }
+          $found = @(Get-Python313)
+          if ($found.Count -eq 0) {
+            Write-Host "This runner has no Python 3.13 (64-bit) installed for all users: nothing to remove."
+            exit 0
+          }
+          $found | ForEach-Object { Write-Host "Found: $($_.Name)  $($_.Id)" }
+          # 1. Its own uninstaller (python.org's installer, kept in the Package Cache) removes all of it.
+          foreach ($b in @($found | Where-Object { $_.Bundle -and $_.Cache -and (Test-Path -LiteralPath $_.Cache) })) {
+            Write-Host "Uninstalling $($b.Name) with its own uninstaller..."
+            $p = Start-Process -FilePath $b.Cache -ArgumentList '/uninstall', '/quiet', '/norestart' -Wait -PassThru
+            Write-Host "  exit code $($p.ExitCode)"
+          }
+          # 2. Windows Installer parts that are left (Windows keeps their .msi files, so this works without that cache).
+          #    IGNOREDEPENDENCIES=ALL: a part may still list the bundle above as needing it.
+          foreach ($m in @(Get-Python313 | Where-Object { -not $_.Bundle -and $_.Id -match '^\{[0-9A-Fa-f-]{36}\}$' })) {
+            Write-Host "Uninstalling $($m.Name)..."
+            $p = Start-Process -FilePath msiexec.exe -ArgumentList '/x', $m.Id, '/qn', '/norestart', 'IGNOREDEPENDENCIES=ALL' -Wait -PassThru
+            Write-Host "  exit code $($p.ExitCode)"
+          }
+          # 3. A bundle entry whose uninstaller is gone: only its registration is left, and it alone blocks python.org's installer.
+          foreach ($b in @(Get-Python313 | Where-Object { $_.Bundle })) {
+            Write-Host "Removing the leftover entry: $($b.Name)"
+            Remove-Item -LiteralPath $b.Key -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          $left = @(Get-Python313)
+          if ($left.Count -gt 0) {
+            Write-Host "::warning title=Runner Python 3.13::Couldn't remove all of this runner's Python 3.13: $(($left | ForEach-Object { $_.Name }) -join ', '). If Setup can't add its own Python because of it, the smoke test says so in a note."
+            exit 1
+          }
+          Write-Host "This runner's Python 3.13 (64-bit) is removed."
+          exit 0
+
+      # Setup's pip runs as this user, so it uses this cache folder.
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\pip\Cache
+          key: setup-pip-${{ runner.os }}-${{ matrix.python }}-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            setup-pip-${{ runner.os }}-${{ matrix.python }}-
+
+      - name: Install, open, update and uninstall amazon_agent (installer\ci_smoke_test.ps1)
+        env:
+          SMOKE_PYTHON: ${{ matrix.python }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $setup = @(Get-ChildItem -Path dist -Filter 'amazon_agent-Setup-*.exe')
+          if ($setup.Count -ne 1) {
+            Write-Host "::error title=Setup.exe::Expected one amazon_agent-Setup-*.exe in the artifact, found $($setup.Count)."
+            exit 1
+          }
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File installer\ci_smoke_test.ps1 -Setup $setup[0].FullName -Python $env:SMOKE_PYTHON
+          exit $LASTEXITCODE

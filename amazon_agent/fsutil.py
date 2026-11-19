@@ -142,29 +142,50 @@ def atomic_write_csv(path: Path, header: list[str], rows: Iterable[Iterable]) ->
     atomic_write_text(path, buf.getvalue(), encoding="utf-8-sig")
 
 
+_READ_RETRY_S = (0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.5)   # about 1.7 s in all
+
+
+def _read_text(path: Path, encoding: str, newline: str | None = None) -> str:
+    """Read a whole text file. On Windows, opening a file at the very moment another thread or process swaps in
+    its new version (atomic writes) can fail with PermissionError for a moment; that is tried again briefly.
+    (Linux never refuses here.) A file that is gone raises FileNotFoundError as usual."""
+    for wait in (*_READ_RETRY_S, None):
+        try:
+            with open(path, "r", encoding=encoding, newline=newline) as fh:
+                return fh.read()
+        except PermissionError:
+            if wait is None or path.is_dir():
+                raise
+            time.sleep(wait)
+    raise AssertionError("unreachable")
+
+
 def read_json(path: Path, default=None):
     path = Path(path)
-    if not path.exists():
+    try:
+        text = _read_text(path, "utf-8")
+    except FileNotFoundError:
         return default
-    with open(path, "r", encoding="utf-8") as fh:
-        return json.load(fh)
+    return json.loads(text)
 
 
 def read_yaml(path: Path, default=None):
     path = Path(path)
-    if not path.exists():
+    try:
+        text = _read_text(path, "utf-8-sig")
+    except FileNotFoundError:
         return default
-    with open(path, "r", encoding="utf-8-sig") as fh:
-        data = yaml.safe_load(fh)
+    data = yaml.safe_load(text)
     return default if data is None else data
 
 
 def read_csv_dicts(path: Path) -> list[dict]:
     path = Path(path)
-    if not path.exists():
+    try:
+        text = _read_text(path, "utf-8-sig", newline="")
+    except FileNotFoundError:
         return []
-    with open(path, "r", encoding="utf-8-sig", newline="") as fh:
-        return list(csv.DictReader(fh))
+    return list(csv.DictReader(io.StringIO(text, newline="")))
 
 
 def append_csv_row(path: Path, header: list[str], row: list) -> None:

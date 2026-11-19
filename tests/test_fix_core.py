@@ -507,7 +507,7 @@ def test_only_old_temp_files_from_atomic_writes_are_removed(tmp_path):
     old_tmp.write_text("x", encoding="utf-8")
     keep = {
         "fresh": deep / ".deadbeef.tmp",               # a write may be going on right now
-        "upper": root / ".0A1B2C3D.tmp",
+        "upper": root / ".0A1B2C3E.tmp",          # not the same name as old_tmp on Windows (names ignore case)
         "longer": root / ".0a1b2c3d4.tmp",
         "no_dot": root / "0a1b2c3d.tmp",
         "user": root / "notes.tmp",

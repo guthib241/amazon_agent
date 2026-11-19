@@ -1,6 +1,6 @@
 # amazon_agent Windows Setup
 
-`amazon_agent-Setup-<version>.exe` installs amazon_agent on a Windows 10 or 11 PC for the current user (no admin rights) and makes it open like an app. The seller's instructions are in the main `README.md` ("Install on Windows (easiest)"). This page is for whoever builds the Setup file.
+`amazon_agent-Setup-<version>.exe` installs amazon_agent on a Windows 10 or 11 PC for the current user (no admin rights) and makes it open like an app. The seller's instructions are in the main `README.md` ("Install") and in `docs/guide.md` ("Install on Windows (easiest)"). This page is for whoever builds the Setup file.
 
 ## Files
 

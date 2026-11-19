@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = ROOT / "amazon_agent"
 ENV_EXAMPLE = ROOT / ".env.example"
 README = ROOT / "README.md"
+GUIDE = ROOT / "docs" / "guide.md"          # the full manual; README is the short front page
 NAME_RE = re.compile(r"^#?\s*([A-Z][A-Z0-9_]*)=")
 
 
@@ -120,7 +121,7 @@ def test_readme_commands_are_real_cli_commands():
     parser = build_parser()
     sub = next(a for a in parser._actions if a.__class__.__name__ == "_SubParsersAction")
     real = set(sub.choices)
-    text = README.read_text(encoding="utf-8")
+    text = README.read_text(encoding="utf-8") + GUIDE.read_text(encoding="utf-8")
     named = []
     for m in re.finditer(r"`agent\.bat ([^`<]+)`", text):
         named += [alt.split()[0] for alt in m.group(1).split("|") if alt.strip()]
@@ -147,7 +148,7 @@ def _layout_paths(text: str) -> list[str]:
 
 
 def test_every_path_in_readme_folder_layout_exists():
-    paths = _layout_paths(README.read_text(encoding="utf-8"))
+    paths = _layout_paths(GUIDE.read_text(encoding="utf-8"))
     checked = [p for p in paths if "<" not in p]
     for expected in ("amazon_agent/spapi.py", "amazon_agent/inbox.py", "amazon_agent/fsutil.py", "amazon_agent/logs.py",
                      "amazon_agent/textutil.py", "amazon_agent/crossproduct.py", "amazon_agent/llm/schema.py",
@@ -155,11 +156,11 @@ def test_every_path_in_readme_folder_layout_exists():
         assert expected in checked
     assert any(p.endswith("/reports/") for p in paths)          # per-product reports folder is documented
     missing = [p for p in checked if not (ROOT / p).exists()]
-    assert not missing, f"README folder layout names paths that don't exist: {missing}"
+    assert not missing, f"guide folder layout names paths that don't exist: {missing}"
 
 
-def test_readme_explains_the_internet_limits_and_the_badge_log():
-    text = README.read_text(encoding="utf-8")
+def test_guide_explains_the_internet_limits_and_the_badge_log():
+    text = GUIDE.read_text(encoding="utf-8")
     assert "api.amazon.com" in text and "proxy" in text
     assert "Nothing in the agent reads it" in text
     assert "badge_watch" not in _package_source()            # so "nothing reads it" stays true

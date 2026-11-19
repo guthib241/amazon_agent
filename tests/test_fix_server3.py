@@ -120,8 +120,8 @@ def test_backup_holds_a_self_contained_checked_ledger_and_the_restore_steps(ui):
     assert db[18:20] == b"\x01\x01"                              # rollback-journal file: no -wal of its own
     assert not any(n.endswith(("-wal", "-shm", "spending.json")) for n in names)
     assert "ledger.sqlite-wal" in steps and "never rolled back" in steps
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    backups = readme.split("### Backups", 1)[1].split("###", 1)[0]
+    guide = (ROOT / "docs" / "guide.md").read_text(encoding="utf-8")
+    backups = guide.split("### Backups", 1)[1].split("###", 1)[0]
     assert "ledger.sqlite-wal" in backups and "ledger.sqlite-shm" in backups
     assert sorted(os.listdir(ui.backups_dir())) == [b["name"]]   # no temp files left
 

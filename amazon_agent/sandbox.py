@@ -88,6 +88,15 @@ def _path_allowed(path) -> bool:
     return any(p == r or p.startswith(r + os.sep) for r in _state["roots"])
 
 
+def _is_null_device(path) -> bool:
+    """The 'throw away' device (nul on Windows, /dev/null elsewhere): writing there stores nothing."""
+    try:
+        p = os.fsdecode(path).strip().lower().replace("/", "\\")
+    except (TypeError, ValueError):
+        return False
+    return p in ("nul", "\\\\.\\nul", "nul:") or os.fsdecode(path) == "/dev/null"
+
+
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
 _PROGRAM_EVENTS = {"subprocess.Popen", "os.system", "os.startfile", "os.exec", "os.spawn", "os.posix_spawn",
                    "os.fork", "os.forkpty", "pty.spawn", "webbrowser.open"}
@@ -117,7 +126,7 @@ def _hook(event: str, args) -> None:
             path, mode, flags = args
             writes = (isinstance(mode, str) and any(c in mode for c in "wax+")) or (
                 isinstance(flags, int) and flags & _WRITE_FLAGS)
-            if writes and not _path_allowed(path):
+            if writes and not _path_allowed(path) and not _is_null_device(path):
                 _record_block(f"file: {path}")
                 raise SandboxBlocked(f"Sandbox: writing outside the data folder is not allowed ({path}).")
             return

@@ -13,11 +13,13 @@ Security:
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import platform
 import re
 import secrets
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -28,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from .. import __version__, activity, ai_tasks, keystore, sandbox
+from .. import __version__, activity, ai_tasks, config, keystore, sandbox
 from ..config import ConfigError, HARD_CEILING_USD, Settings, load_settings, model_choices, save_ui_settings
 from ..fsutil import atomic_write_bytes, atomic_write_json, atomic_write_text, read_csv_dicts, read_json
 from ..keywords.importers import SUPPORTED, raw_files
@@ -36,8 +38,8 @@ from ..ledger import BudgetExceeded, Ledger
 from ..inbox import InboxBusy, read_inbox
 from ..inbox import resolve as watch_resolve
 from ..inbox import scan as watch_scan
-from ..listing.approve import (ApprovalError, METRICS_HEADER, add_metrics, approve_variant, export_approved,
-                               mark_published, parse_business_report)
+from ..listing.approve import (ApprovalError, METRICS_HEADER, add_metrics, approve_variant, check_draft_names,
+                               export_approved, mark_published, parse_business_report)
 from ..llm import LLM, LLMError, LLMFatalError, LLMTemporaryError, LLMUnavailable
 from ..llm.schema import STR, obj
 from ..logs import get_logger
@@ -51,6 +53,7 @@ log = get_logger("ui")
 STATIC = Path(__file__).resolve().parent / "static"
 IS_WINDOWS = platform.system() == "Windows"
 MAX_UPLOAD = 50 * 1024 * 1024
+MAX_DRAIN = 200 * 1024 * 1024       # a refused upload is read and thrown away up to this size, then cut off
 FILE_KINDS = {"poe": "Product Opportunity Explorer", "top_search_terms": "Top Search Terms",
               "sqp": "Search Query Performance", "other": "Your own lists"}
 STEP_LABELS = {"card": "Card", "seeds": "Seeds", "files": "Files", "import": "Read", "relevance": "Fit",
@@ -107,6 +110,80 @@ def _friendly_llm_error(exc: Exception) -> ApiError:
         return ApiError(400, "The AI service refused the request. Check the API key and your account credit.",
                         code="refused", detail=str(exc))
     return ApiError(500, f"The AI model gave an unusable answer: {exc}", code="bad_answer")
+
+
+def _config_error(exc: ConfigError) -> dict:
+    """A broken setting (usually in the .env file) as a plain answer the page can show in its banner.
+    Values from .env are read into this process once and kept, so a fix takes effect only after a restart."""
+    return {"error": f"Setting problem: {str(exc).rstrip('. ')}. Fix it in the .env file in the agent's folder, "
+                     f"then close the agent window and start the agent again.", "code": "config"}
+
+
+def _bad_request(what: str) -> ApiError:
+    return ApiError(400, f"The app sent something the agent didn't understand ({what}). "
+                         f"Reload the page and try again.")
+
+
+def _text_value(body: dict, key: str, default: str = "") -> str:
+    """A text field of a request. A list, a number or an object there is a bad request (400), not a crash."""
+    v = body.get(key, default)
+    if v is None:
+        return default
+    if not isinstance(v, str):
+        raise _bad_request(key)
+    return v
+
+
+def _dict_value(body: dict, key: str) -> dict:
+    v = body.get(key)
+    if v is None:
+        return {}
+    if not isinstance(v, dict):
+        raise _bad_request(key)
+    return v
+
+
+def _listing_value(body: dict) -> dict:
+    listing = _dict_value(body, "listing")
+    if not isinstance(listing.get("bullets", []), (list, type(None))):
+        raise _bad_request("bullets")
+    return {**listing, "bullets": listing.get("bullets") or []}
+
+
+def _ledger_closed(exc: Exception) -> bool:
+    return isinstance(exc, sqlite3.ProgrammingError) and "closed" in str(exc).lower()
+
+
+_CHECKING_PREFIX = "checking_"      # a Business Report upload while the agent reads it
+_CHECKING_NAME = re.compile(r"checking_[0-9a-f]{8}_.+")
+
+
+def _remove_quietly(path: Path) -> None:
+    """Delete a file the agent wrote for itself; a delete that fails never turns the answer into an error. On
+    Windows an open file can't be deleted (a reader not yet tidied up, antivirus for a moment), so try again."""
+    for attempt in range(3):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except OSError as exc:
+            if attempt == 2:
+                log.warning("couldn't delete %s: %s", path.name, exc)
+                return
+            gc.collect()                # frees a reader that still holds the file open
+            time.sleep(0.2 * (attempt + 1))
+
+
+def _remove_old_checking_copies(folder: Path, older_than_s: float = 3600) -> None:
+    """Business Report copies that a power cut or a failed delete left behind (an upload is checked in seconds)."""
+    if not folder.is_dir():
+        return
+    cutoff = time.time() - older_than_s
+    for p in folder.iterdir():
+        try:
+            if _CHECKING_NAME.fullmatch(p.name) and p.is_file() and p.stat().st_mtime < cutoff:
+                _remove_quietly(p)
+        except OSError:
+            continue
 
 
 class AgentUI:
@@ -279,6 +356,7 @@ class AgentUI:
                 products.append(self.product_summary(s, slug))
             except Exception as exc:
                 products.append({"slug": slug, "error": str(exc)})
+        amazon = self.amazon_state(s)
         return {
             "version": __version__,
             "now": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -302,19 +380,32 @@ class AgentUI:
                          "watch_downloads": s.watch_downloads, "watch_folder": s.watch_folder,
                          "watch_dir": str(s.watch_dir),
                          "choices": model_choices()},
+            "settings_warnings": config.saved_settings_problems(s.data_dir),
             "last_error": self.last_error(),
-            "amazon": self.amazon_state(s),
+            "amazon": amazon,
             "estimate": self.estimate(),
             "inbox": [{k: i[k] for k in ("id", "name", "kind_name", "rows", "candidates", "found_at")}
                       for i in read_inbox(s)],
             "schedule": self.schedule_status(),
             "sandbox": {
-                "worker": {"network": sorted(sandbox.AI_HOSTS), "files": str(s.data_dir), "programs": False},
+                "worker": {"network": self.worker_hosts(s, amazon["connected"]), "files": str(s.data_dir),
+                           "programs": False},
                 "ui": sandbox.status(),
             },
             "platform": platform.system(),
             "data_dir": str(s.data_dir),
         }
+
+    @staticmethod
+    def worker_hosts(s: Settings, amazon_connected: bool) -> list[str]:
+        """The hosts the worker's sandbox really allows (as cli.cmd_run installs it): the AI service, your
+        proxy if this PC uses one, and Amazon's read-only API for your region once Amazon keys are saved."""
+        from ..spapi import sandbox_hosts
+
+        hosts = set(sandbox.AI_HOSTS) | sandbox._proxy_hosts()
+        if amazon_connected:
+            hosts |= sandbox_hosts(s.spapi_region)
+        return sorted({h.lower() for h in hosts})
 
     def estimate(self) -> dict:
         if self._estimate and time.monotonic() - self._estimate[0] < 20:
@@ -348,11 +439,12 @@ class AgentUI:
 
     def inbox_action(self, body: dict) -> dict:
         s = self.settings()
-        slug = body.get("slug") or None
+        slug = _text_value(body, "slug") or None
+        item_id = _text_value(body, "id")
         if slug:
             self.product_dir(slug)
         try:
-            out = watch_resolve(s, self.ledger, str(body.get("id", "")), slug)
+            out = watch_resolve(s, self.ledger, item_id, slug)
         except (KeyError, FileNotFoundError) as exc:
             raise ApiError(400, str(exc).strip("'")) from exc
         except InboxBusy as exc:
@@ -368,6 +460,8 @@ class AgentUI:
         activity.use(act)
         try:
             counts = watch_scan(s, self.ledger)
+        except InboxBusy as exc:
+            raise ApiError(409, str(exc)) from exc
         finally:
             activity.use(None)
         return {"ok": True, **counts, "folder": str(s.watch_dir)}
@@ -397,26 +491,32 @@ class AgentUI:
         return v
 
     def draft_check(self, slug: str, body: dict) -> dict:
-        v = self._evaluate(slug, body.get("listing") or {}, bool(body.get("refill_backend")))
+        v = self._evaluate(slug, _listing_value(body), bool(body.get("refill_backend")))
         return {"backend": v["backend"], "report": v["report"], "coverage": v["coverage"]}
 
     def draft_save(self, slug: str, body: dict) -> dict:
         from ..listing.export import paste_ready
 
         pdir = self.product_dir(slug)
-        version = str(body.get("version", ""))
+        version = _text_value(body, "version")
+        base_label = _text_value(body, "base_label", "A") or "A"
+        try:
+            check_draft_names(version, base_label)      # only draft names, never a path
+        except ApprovalError as exc:
+            raise ApiError(400, str(exc)) from exc
+        listing = _listing_value(body)
         vdir = pdir / "drafts" / version
         data = read_json(vdir / "variants.json", None)
         if not data:
             raise ApiError(404, "Draft not found.")
-        base = re.sub(r"\d+$", "", str(body.get("base_label", "A"))) or "A"
+        base = re.sub(r"[0-9]+$", "", base_label) or "A"
         taken = {v["label"] for v in data["variants"]}
         n = 2
         while f"{base}{n}" in taken:
             n += 1
         label = f"{base}{n}"
-        v = self._evaluate(slug, body.get("listing") or {}, bool(body.get("refill_backend")))
-        v.update({"label": label, "notes": f"Edited by you from draft {body.get('base_label')}", "keywords_used": [],
+        v = self._evaluate(slug, listing, bool(body.get("refill_backend")))
+        v.update({"label": label, "notes": f"Edited by you from draft {base_label}", "keywords_used": [],
                   "repairs": [{"model_tier": "you", "model": "edited by you", "problems": []}],
                   "status": "ok" if v["report"]["ok"] else "needs_human"})
         data["variants"].append(v)
@@ -424,8 +524,8 @@ class AgentUI:
         store = rules_for(card["store"], self.settings().store_overrides_path)
         atomic_write_text(vdir / f"variant_{label}.txt", paste_ready(v, store, card["brand"], version))
         atomic_write_json(vdir / "variants.json", data)
-        self.ledger.event("draft_edited", f"{version} {label} from {body.get('base_label')}", slug)
-        activity.Activity(self.ledger, None).emit("info", f"You edited draft {body.get('base_label')} (saved as {label})",
+        self.ledger.event("draft_edited", f"{version} {label} from {base_label}", slug)
+        activity.Activity(self.ledger, None).emit("info", f"You edited draft {base_label} (saved as {label})",
                                                   product=slug)
         return {"ok": True, "label": label, "status": v["status"]}
 
@@ -439,12 +539,32 @@ class AgentUI:
         if Path(name).suffix.lower() not in (".csv", ".xlsx", ".tsv", ".txt"):
             raise ApiError(400, "Use the .csv file from Business Reports.")
         target = pdir / "reports" / "business" / f"{day}_{name}"
-        atomic_write_bytes(target, data)
         card = load_card(pdir)
+        _remove_old_checking_copies(target.parent)
+        # Read a copy first and keep the report only if it can be read: a wrong file is not left behind, and it
+        # never replaces a good report saved earlier under the same name.
+        checking = target.with_name(f"{_CHECKING_PREFIX}{secrets.token_hex(4)}_{target.name}")
+        atomic_write_bytes(checking, data)
+        problem = None
         try:
-            values = parse_business_report(target, card["asin"])
+            values = parse_business_report(checking, card["asin"])
         except ValueError as exc:
-            raise ApiError(400, str(exc)) from exc
+            problem = str(exc)
+        except Exception as exc:
+            log.warning("business report %s couldn't be read: %s", name, str(exc))   # text only: keeps no file open
+            problem = "Couldn't read this file. Use the .csv file from Business Reports."
+        # Deleted only here, after the except blocks: until they end, the error still holds the reader of an
+        # .xlsx file, and Windows can't delete a file that is open.
+        if problem is not None:
+            _remove_quietly(checking)
+            raise ApiError(400, problem)
+        try:
+            atomic_write_bytes(target, data)    # retries while Excel or antivirus holds the old report for a moment
+        except PermissionError as exc:
+            raise ApiError(409, "Couldn't save the report because another program has the file open. Close it "
+                                "(for example in Excel) and try again.") from exc
+        finally:
+            _remove_quietly(checking)
         add_metrics(pdir, slug, self.ledger, {**values, "date": day, "notes": "from Business Report"})
         activity.Activity(self.ledger, None).emit("info", f"Read your Business Report for {day}", product=slug)
         return {"ok": True, "values": values}
@@ -467,14 +587,14 @@ class AgentUI:
         from ..spapi import save_credentials, sandbox_hosts
 
         s = self.settings()
-        region = str(body.get("region", ""))
+        region = _text_value(body, "region")
         if region not in ("na", "eu", "fe"):
             raise ApiError(400, "Choose the Amazon region of your store (North America, Europe or Far East).")
+        keys = [_text_value(body, k) for k in ("client_id", "client_secret", "refresh_token")]
+        marketplace_id = _text_value(body, "marketplace_id")
         try:
-            save_credentials(str(body.get("client_id", "")), str(body.get("client_secret", "")),
-                             str(body.get("refresh_token", "")))
-            save_ui_settings(s.data_dir, {"spapi_region": region,
-                                          "spapi_marketplace_id": str(body.get("marketplace_id", ""))})
+            save_credentials(*keys)
+            save_ui_settings(s.data_dir, {"spapi_region": region, "spapi_marketplace_id": marketplace_id})
         except (ValueError, keystore.KeyStoreUnavailable, ConfigError) as exc:
             raise ApiError(400, str(exc)) from exc
         if sandbox.status()["on"]:
@@ -509,6 +629,7 @@ class AgentUI:
 
     def amazon_fetch_sqp(self, slug: str) -> dict:
         from ..spapi import SpApiClient, SpApiError, fetch_sqp, load_credentials
+        from ..stores import UnknownStore, WrongRegion, sqp_marketplace
 
         s = self.settings()
         pdir = self.product_dir(slug)
@@ -519,7 +640,12 @@ class AgentUI:
         if not card["asin"]:
             raise ApiError(400, "Add your ASIN to the product card first.")
         try:
-            path, n = fetch_sqp(SpApiClient(creds, http=self.spapi_http), s.spapi_marketplace_id, card["asin"], pdir)
+            # each product's report comes from its own store, not from the one store saved in Settings
+            marketplace_id = sqp_marketplace(card["store"], s.spapi_region)
+        except (WrongRegion, UnknownStore) as exc:
+            raise ApiError(400, str(exc)) from exc
+        try:
+            path, n = fetch_sqp(SpApiClient(creds, http=self.spapi_http), marketplace_id, card["asin"], pdir)
         except SpApiError as exc:
             raise ApiError(400, str(exc)) from exc
         except Exception as exc:
@@ -729,8 +855,8 @@ class AgentUI:
         return {"ok": True}
 
     def extract(self, body: dict) -> dict:
-        notes = (body.get("notes") or "").strip()
-        lang = (body.get("language") or "").strip()
+        notes = _text_value(body, "notes").strip()
+        lang = _text_value(body, "language").strip()
         if len(notes) < 10:
             raise ApiError(400, "Write a few lines about the product first.")
         if lang not in LANGUAGE_NAMES:
@@ -742,7 +868,10 @@ class AgentUI:
         return {"fields": data}
 
     def create_product(self, body: dict) -> dict:
-        card = normalise(body.get("card") or {})
+        try:
+            card = normalise(_dict_value(body, "card"))
+        except TypeError as exc:            # e.g. a number where a list of features belongs
+            raise _bad_request("card") from exc
         missing = missing_fields(card)
         if missing:
             raise ApiError(400, "Still needed: " + "; ".join(missing), missing=missing)
@@ -757,14 +886,20 @@ class AgentUI:
     def save_card(self, slug: str, body: dict) -> dict:
         pdir = self.product_dir(slug)
         old = load_card(pdir)
-        card = normalise({**old, **(body.get("card") or {})})
+        try:
+            card = normalise({**old, **_dict_value(body, "card")})
+        except TypeError as exc:
+            raise _bad_request("card") from exc
         save_card(pdir, card)
         self.ledger.event("card_saved", "product card updated from the UI", slug)
         return {"ok": True, "missing": missing_fields(card)}
 
     def save_seeds(self, slug: str, body: dict) -> dict:
         pdir = self.product_dir(slug)
-        seeds = [str(x).strip() for x in body.get("seeds") or [] if str(x).strip()]
+        raw_seeds = body.get("seeds") or []
+        if not isinstance(raw_seeds, list):
+            raise _bad_request("seeds")
+        seeds = [str(x).strip() for x in raw_seeds if str(x).strip()]
         if not seeds:
             raise ApiError(400, "Keep at least one seed search term.")
         card = load_card(pdir)
@@ -795,7 +930,7 @@ class AgentUI:
         if not name or Path(name).suffix.lower() not in SUPPORTED:
             raise ApiError(400, "Use a .csv, .tsv, .txt or .xlsx file.")
         if len(data) > MAX_UPLOAD:
-            raise ApiError(400, "That file is bigger than 50 MB.")
+            raise ApiError(413, "That file is bigger than 50 MB.")
         target = pdir / "raw" / kind / name
         atomic_write_bytes(target, data)
         self.ledger.event("file_added", f"{kind}/{name} ({len(data)} bytes)", slug)
@@ -815,19 +950,20 @@ class AgentUI:
 
     def approve(self, slug: str, body: dict) -> dict:
         pdir = self.product_dir(slug)
+        label = _text_value(body, "label")
         try:
-            out = approve_variant(pdir, slug, str(body.get("version")), str(body.get("label")), self.ledger,
-                                  str(body.get("note") or ""), approved_by="seller (UI)")
+            out = approve_variant(pdir, slug, _text_value(body, "version"), label, self.ledger,
+                                  _text_value(body, "note"), approved_by="seller (UI)")
         except ApprovalError as exc:
             raise ApiError(400, str(exc)) from exc
-        activity.Activity(self.ledger, None).emit("step_done", f"You approved draft {body.get('label')}",
+        activity.Activity(self.ledger, None).emit("step_done", f"You approved draft {label}",
                                                   product=slug, step="approval")
         return {"ok": True, "file": str(out), "text": out.read_text(encoding="utf-8")}
 
     def published(self, slug: str, body: dict) -> dict:
         pdir = self.product_dir(slug)
         try:
-            return {"ok": True, "message": mark_published(pdir, slug, self.ledger, body.get("date") or None)}
+            return {"ok": True, "message": mark_published(pdir, slug, self.ledger, _text_value(body, "date") or None)}
         except ValueError as exc:
             raise ApiError(400, str(exc) or "Use a date like 2026-11-20.") from exc
 
@@ -841,10 +977,10 @@ class AgentUI:
 
     def retry(self, slug: str, body: dict) -> dict:
         self.product_dir(slug)
-        step = body.get("step")
+        step = _text_value(body, "step")
         if step and step not in STEP_NAMES:
             raise ApiError(400, "Unknown step.")
-        self.ledger.reset_steps(slug, step)
+        self.ledger.reset_steps(slug, step or None)
         return {"ok": True}
 
     def save_settings(self, body: dict) -> dict:
@@ -915,6 +1051,7 @@ def _make_handler(app: AgentUI):
             return bool(morsel) and secrets.compare_digest(morsel.value, app.token)
 
         def _headers(self, status: int, ctype: str, extra: dict | None = None, length: int | None = None):
+            self._started = True             # from here on, an error can't be answered as JSON any more
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", "no-store")
@@ -941,11 +1078,48 @@ def _make_handler(app: AgentUI):
             self._headers(status, ctype, length=len(body))
             self.wfile.write(body)
 
+        def _fail(self, status: int, obj: dict) -> None:
+            """Answer an error as JSON, unless the answer had already started (a live stream, say): then the
+            connection is just closed, never a second answer written into the first."""
+            if getattr(self, "_started", False):
+                self.close_connection = True
+                return
+            try:
+                self._json(status, obj)
+            except OSError:                  # the browser has gone (tab closed or reloaded)
+                self.close_connection = True
+
         def _read_body(self) -> bytes:
-            n = int(self.headers.get("Content-Length") or 0)
-            if n > MAX_UPLOAD + 1024:
+            raw = (self.headers.get("Content-Length") or "0").strip()
+            if not re.fullmatch(r"[0-9]{1,15}", raw):
+                # a negative or garbled length would leave the read below waiting forever
+                self.close_connection = True
+                raise ApiError(400, "The upload was not understood. Reload the page and try again.")
+            n = int(raw)
+            if n > MAX_UPLOAD:
+                self._discard_body(n)
                 raise ApiError(413, "That file is bigger than 50 MB.")
             return self.rfile.read(n) if n else b""
+
+        def _discard_body(self, n: int) -> None:
+            """Read and throw away a body that is refused, so the browser receives the answer instead of a
+            broken connection. Up to MAX_DRAIN bytes; the connection is closed after the answer either way."""
+            self.close_connection = True
+            left = min(n, MAX_DRAIN)
+            try:
+                while left > 0:
+                    chunk = self.rfile.read(min(left, 1 << 20))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+            except OSError:
+                pass
+
+        def _after(self, q: dict) -> int:
+            raw = (q.get("after") or ["0"])[0]
+            if not re.fullmatch(r"[0-9]{1,18}", raw):
+                raise _bad_request("after")
+            return int(raw)
 
         def _json_body(self) -> dict:
             raw = self._read_body()
@@ -974,6 +1148,7 @@ def _make_handler(app: AgentUI):
                 return self._text(403, "This link is from an older start. Use the link in the agent window.")
             if not self._authed():
                 return self._text(401, LOCKED_PAGE, "text/html; charset=utf-8")
+            self._started = False
             try:
                 if url.path in ("/", "/index.html"):
                     return self._static("index.html")
@@ -982,11 +1157,11 @@ def _make_handler(app: AgentUI):
                 if url.path == "/api/state":
                     return self._json(200, app.state())
                 if url.path == "/api/activity":
-                    after = int((q.get("after") or ["0"])[0])
+                    after = self._after(q)
                     rows = app.ledger.activity_after(after) if after else app.ledger.activity_tail(300)
                     return self._json(200, rows)
                 if url.path == "/api/stream":
-                    return self._stream(int((q.get("after") or ["0"])[0]))
+                    return self._stream(self._after(q))
                 if url.path == "/api/stores":
                     return self._json(200, app.stores())
                 if url.path == "/api/agent":
@@ -1002,12 +1177,14 @@ def _make_handler(app: AgentUI):
                     return self._json(200, app.product_detail(m.group(1)))
                 return self._json(404, {"error": "Not found."})
             except ApiError as exc:
-                return self._json(exc.status, {"error": exc.message, **exc.extra})
-            except (BrokenPipeError, ConnectionResetError):
+                return self._fail(exc.status, {"error": exc.message, **exc.extra})
+            except ConfigError as exc:
+                return self._fail(500, _config_error(exc))
+            except ConnectionError:          # the tab was closed or reloaded (Windows: ConnectionAbortedError)
                 return
             except Exception as exc:
                 log.exception("UI GET %s failed", url.path)
-                return self._json(500, {"error": f"Something went wrong: {exc}"})
+                return self._fail(500, {"error": f"Something went wrong: {exc}"})
 
         def _static(self, name: str):
             path = (STATIC / name).resolve()
@@ -1018,31 +1195,45 @@ def _make_handler(app: AgentUI):
             self.wfile.write(body)
 
         def _stream(self, after: int):
+            # Everything the first message needs is read before the stream starts, so a problem here (a broken
+            # setting, say) is still answered as plain JSON that the page can show.
+            tail = [] if after else app.ledger.activity_tail(250)
+            first_state = app.state()
             self._headers(200, "text/event-stream; charset=utf-8", {"Connection": "keep-alive"})
-            last_id = after
-            if not after:
-                tail = app.ledger.activity_tail(250)
+            self.close_connection = True
+            # From here on nothing may be answered as JSON: any problem just ends the stream (the page
+            # reconnects by itself and then gets a normal answer).
+            try:
+                last_id = after
                 for r in tail:
                     self._event("activity", r)
-                last_id = tail[-1]["id"] if tail else 0
-            self._event("state", app.state())
-            self.wfile.flush()
-            last_state = time.monotonic()
-            last_ping = time.monotonic()
-            while True:
-                rows = app.ledger.activity_after(last_id)
-                for r in rows:
-                    self._event("activity", r)
-                    last_id = r["id"]
-                now = time.monotonic()
-                if rows or now - last_state > 2.0:
-                    self._event("state", app.state())
-                    last_state = now
-                if now - last_ping > 15:
-                    self.wfile.write(b": ping\n\n")
-                    last_ping = now
+                if tail:
+                    last_id = tail[-1]["id"]
+                self._event("state", first_state)
                 self.wfile.flush()
-                time.sleep(0.5)
+                last_state = time.monotonic()
+                last_ping = time.monotonic()
+                while not app._stop.is_set():
+                    rows = app.ledger.activity_after(last_id)
+                    for r in rows:
+                        self._event("activity", r)
+                        last_id = r["id"]
+                    now = time.monotonic()
+                    if rows or now - last_state > 2.0:
+                        self._event("state", app.state())
+                        last_state = now
+                    if now - last_ping > 15:
+                        self.wfile.write(b": ping\n\n")
+                        last_ping = now
+                    self.wfile.flush()
+                    app._stop.wait(0.5)
+            except OSError as exc:           # the tab was closed or reloaded (ConnectionError is an OSError)
+                log.debug("live stream closed: %s", exc)
+            except ConfigError as exc:
+                log.warning("live stream stopped: setting problem: %s", exc)
+            except Exception as exc:
+                if not (app._stop.is_set() or _ledger_closed(exc)):   # quiet while the app shuts down
+                    log.exception("live stream stopped")
 
         def _event(self, name: str, data) -> None:
             payload = json.dumps(data, ensure_ascii=False, default=str)
@@ -1057,16 +1248,17 @@ def _make_handler(app: AgentUI):
             url = urlparse(self.path)
             q = parse_qs(url.query)
             p = url.path
+            self._started = False
             try:
                 if p == "/api/run":
-                    return self._json(200, app.start_run(self._json_body().get("product") or None))
+                    return self._json(200, app.start_run(_text_value(self._json_body(), "product") or None))
                 if p == "/api/pause":
                     return self._json(200, app.pause())
                 if p == "/api/resume":
                     return self._json(200, app.resume())
                 if p == "/api/key":
                     b = self._json_body()
-                    return self._json(200, app.save_key(b.get("key", ""), bool(b.get("test", True))))
+                    return self._json(200, app.save_key(_text_value(b, "key"), bool(b.get("test", True))))
                 if p == "/api/key/test":
                     return self._json(200, app.ping())
                 if p == "/api/key/delete":
@@ -1075,7 +1267,7 @@ def _make_handler(app: AgentUI):
                     return self._json(200, app.save_settings(self._json_body()))
                 if p == "/api/schedule":
                     b = self._json_body()
-                    return self._json(200, app.schedule(bool(b.get("install", True)), b.get("time", "02:30")))
+                    return self._json(200, app.schedule(bool(b.get("install", True)), _text_value(b, "time", "02:30")))
                 if p == "/api/amazon/keys":
                     return self._json(200, app.amazon_save(self._json_body()))
                 if p == "/api/amazon/test":
@@ -1106,7 +1298,7 @@ def _make_handler(app: AgentUI):
                         ("card", None): lambda: app.save_card(slug, body),
                         ("seeds", None): lambda: app.save_seeds(slug, body),
                         ("seeds", "suggest"): lambda: app.suggest_seeds(slug),
-                        ("files", "delete"): lambda: app.delete_file(slug, str(body.get("path", ""))),
+                        ("files", "delete"): lambda: app.delete_file(slug, _text_value(body, "path")),
                         ("approve", None): lambda: app.approve(slug, body),
                         ("published", None): lambda: app.published(slug, body),
                         ("metrics", None): lambda: app.metrics(slug, body),
@@ -1121,12 +1313,14 @@ def _make_handler(app: AgentUI):
                         return self._json(200, fn())
                 return self._json(404, {"error": "Not found."})
             except ApiError as exc:
-                return self._json(exc.status, {"error": exc.message, **exc.extra})
-            except (BrokenPipeError, ConnectionResetError):
+                return self._fail(exc.status, {"error": exc.message, **exc.extra})
+            except ConfigError as exc:
+                return self._fail(500, _config_error(exc))
+            except ConnectionError:          # the tab was closed or reloaded (Windows: ConnectionAbortedError)
                 return
             except Exception as exc:
                 log.exception("UI POST %s failed", p)
-                return self._json(500, {"error": f"Something went wrong: {exc}"})
+                return self._fail(500, {"error": f"Something went wrong: {exc}"})
 
     return Handler
 
@@ -1161,5 +1355,8 @@ def serve(root: Path | None = None, port: int = 8765, open_browser: bool = True)
     except KeyboardInterrupt:
         pass
     finally:
+        app._stop.set()                      # live streams and the downloads watcher end first...
+        if app._auto_timer is not None:
+            app._auto_timer.cancel()
         httpd.server_close()
-        app.ledger.close()
+        app.ledger.close()                   # ...then the ledger closes

@@ -25,6 +25,7 @@ from .fsutil import (
     hash_paths,
     read_csv_dicts,
     read_json,
+    remove_stale_temp_files,
     sha256_obj,
 )
 from .keywords import brain
@@ -36,7 +37,7 @@ from .listing.writer import finish_variant, write_drafts
 from .llm import LLM, LLMBadOutput, LLMFatalError, LLMTemporaryError, LLMUnavailable
 from .logs import get_logger
 from .product.card import card_hash, facts_hash, load_card, missing_fields, save_card, writer_facts
-from .stores import rules_for
+from .stores import UnknownStore, WrongRegion, rules_for, sqp_marketplace
 
 log = get_logger("pipeline")
 MAX_ATTEMPTS = 3
@@ -104,6 +105,14 @@ def _fhash(*paths: Path) -> str:
     return hash_paths(paths)
 
 
+def _store_limits(store) -> dict:
+    """The store's rules as they affect the drafts. The marketplace ID is left out: it changes nothing the writer
+    does, and leaving it out keeps drafts written before it was added (no new AI cost after an update)."""
+    d = asdict(store)
+    d.pop("marketplace_id", None)
+    return d
+
+
 # ------------------------------------------------------------------ steps
 class Step:
     name = ""
@@ -152,7 +161,7 @@ Seed search terms:
 3. Optional: any other keyword list you made by hand (one keyword per line, or a CSV with a 'keyword' column)
    - Save in:  {raw}\\other\\
 
-Then run:  amazon_agent run {product}    (or let the scheduled run pick it up)
+Then run:  agent.bat run {product}    (or let the scheduled run pick it up)
 Refresh these downloads every 2-4 weeks; the agent re-scores automatically when files change.
 """
 
@@ -190,7 +199,7 @@ class SeedsStep(Step):
                                     seeds="\n".join(f"  - {s}" for s in terms))
             atomic_write_text(ctx.pdir / "DOWNLOAD_CHECKLIST.txt", text)
             return StepResult("done", f"{len(terms)} seed search terms accepted automatically")
-        return StepResult("waiting_user", f"Confirm seed search terms: amazon_agent seeds {ctx.product}")
+        return StepResult("waiting_user", f"Confirm seed search terms: agent.bat seeds {ctx.product}")
 
     def outputs_exist(self, ctx):
         return super().outputs_exist(ctx)
@@ -372,7 +381,7 @@ class WriteStep(Step):
     def fingerprint(self, ctx):
         s = ctx.settings
         return sha256_obj([_fhash(_p(ctx, "keyword_plan.json"), _p(ctx, "keywords_scored.json"), _p(ctx, "brands.json")),
-                           facts_hash(ctx.card()), asdict(ctx.store()), s.model_main, s.model_strong])
+                           facts_hash(ctx.card()), _store_limits(ctx.store()), s.model_main, s.model_strong])
 
     def outputs_exist(self, ctx):
         return latest_version(ctx.pdir) is not None
@@ -383,7 +392,7 @@ class WriteStep(Step):
         s = ctx.settings
         core = {"title": plan.get("title_keywords", [])[:12], "targets": plan.get("target_phrases", []),
                 "groups": [(g.get("name"), g.get("terms", [])[:5]) for g in plan.get("groups", [])]}
-        return sha256_obj([facts_hash(ctx.card()), asdict(ctx.store()), s.model_main, s.model_strong, core])
+        return sha256_obj([facts_hash(ctx.card()), _store_limits(ctx.store()), s.model_main, s.model_strong, core])
 
     def run(self, ctx):
         fp = self.fingerprint(ctx)
@@ -465,10 +474,14 @@ class ReviewStep(Step):
         atomic_write_text(vdir / "REVIEW_ME.md", review_report(
             product=ctx.product, version=version, store=store, brand=card["brand"], variants=data["variants"],
             plan=read_json(_p(ctx, "keyword_plan.json"), {}), review=review, excluded=excluded, cost_note=cost_note))
-        if review:
+        rec = ""
+        if review and str(review.get("recommended") or "").strip().lower() == "none":
+            activity.current().warn("The final review found serious problems in every draft", review.get("reason", ""))
+            rec = "; the final review found serious problems in every draft"
+        elif review and review.get("recommended"):
             activity.current().info(f"{activity.model_name(ctx.settings.model_strong)} recommends draft {review['recommended']}",
                                     review.get("reason", ""))
-        rec = f"; the review recommends draft {review['recommended']}" if review else ""
+            rec = f"; the review recommends draft {review['recommended']}"
         return StepResult("done", f"Draft {version} checked{rec}")
 
 
@@ -491,29 +504,36 @@ class ApprovalStep(Step):
                 activity.current().info(f"Approved draft {label} by itself (auto mode): {why}",
                                         "Paste it into Seller Central yourself; the agent never changes your Amazon listing.")
                 return StepResult("done", f"Draft {version} {label} approved automatically")
-            if why == NO_REVIEW_FOR_AUTO_APPROVE:
+            if why in (NO_REVIEW_FOR_AUTO_APPROVE, REVIEW_FOUND_PROBLEMS_IN_ALL):
                 return StepResult("waiting_user", f"Draft {version} is ready and waits for you: {why}")
             return StepResult("waiting_user", f"Draft {version} is ready, but no draft passed every check, so it "
                                               f"waits for you ({why})")
         return StepResult("waiting_user", f"Draft {version} is ready for you to approve "
-                                          f"(Drafts tab, or: amazon_agent approve {ctx.product})")
+                                          f"(Drafts tab, or: agent.bat approve {ctx.product})")
 
 
 NO_REVIEW_FOR_AUTO_APPROVE = (
     "auto-approve only picks a draft that the final review has checked, and these drafts have no final review. "
     "Turn on 'Final review of every draft set' and choose a model for 'Hard cases and final review' in Settings")
 
+REVIEW_FOUND_PROBLEMS_IN_ALL = (
+    "the final review found serious problems in every draft, so auto-approve didn't pick one. "
+    "Read the review notes in the Drafts tab and decide yourself")
+
 
 def pick_for_auto_approve(vdir: Path) -> tuple[str | None, str]:
     """Choose a draft only if it passes every rule AND the final review checked it and found no unsupported
     statements and no keyword stuffing. No final review (or no review entry for a draft) means: wait for the
-    seller. Order: the review's recommendation first, then fewest warnings."""
+    seller, and so does a review that recommends none of the drafts (serious problems in every one).
+    Order: the review's recommendation first, then fewest warnings."""
     data = read_json(vdir / "variants.json", {}) or {}
     review = read_json(vdir / "review.json", None)
     entries = review.get("variants") if isinstance(review, dict) else None
     reviewed = {v.get("label"): v for v in (entries if isinstance(entries, list) else []) if isinstance(v, dict)}
     if not reviewed:
         return None, NO_REVIEW_FOR_AUTO_APPROVE
+    if str(review.get("recommended") or "").strip().lower() == "none":
+        return None, REVIEW_FOUND_PROBLEMS_IN_ALL
     ok = []
     not_checked = []
     for v in data.get("variants", []):
@@ -555,7 +575,7 @@ def run_product(ctx: Ctx) -> tuple[str, str]:
         return "failed", f"no product card in {ctx.pdir}"
     for step in STEPS:
         if ctx.should_stop():
-            return "paused", "STOP file present (amazon_agent resume to continue)"
+            return "paused", "STOP file present (agent.bat resume to continue)"
         try:
             fp = step.fingerprint(ctx)
         except Exception as exc:
@@ -571,7 +591,7 @@ def run_product(ctx: Ctx) -> tuple[str, str]:
                     activity.current().emit("info", "Trying a failed step again by itself (auto mode)",
                                             detail=row.message or "", product=ctx.product, step=step.name)
                 else:
-                    return "failed", f"{step.name}: {row.message} (after fixing, run: amazon_agent retry {ctx.product})"
+                    return "failed", f"{step.name}: {row.message} (after fixing, run: agent.bat retry {ctx.product})"
         attempts = led.start_step(ctx.product, step.name, fp)
         ctx.say(f"  {ctx.product}: {step.name}...")
         act = activity.current()
@@ -682,7 +702,10 @@ def estimate_run_cost(settings: Settings, ledger: Ledger, products: list[str] | 
 
 def weekly_amazon_reports(settings: Settings, ledger: Ledger, act, slugs: list[str]) -> None:
     """When Amazon is connected (read-only): once a week, fetch last week's Search Query Performance for
-    each product that has an ASIN. Missed weeks are caught up on the next run."""
+    each product that has an ASIN, for the product's own store. Missed weeks are caught up on the next run.
+    The keys work in one Amazon region, so a product sold in a store of another region is skipped with a warning
+    (at most once a week). So is a product in a store where Amazon's API has no Brand Analytics reports
+    (stores.NoBrandAnalytics): asking would only fail on every run."""
     from .spapi import SpApiClient, SpApiError, fetch_sqp, load_credentials
 
     creds = load_credentials(settings.spapi_region)
@@ -700,9 +723,17 @@ def weekly_amazon_reports(settings: Settings, ledger: Ledger, act, slugs: list[s
         if settings.stop_file.exists():
             return
         try:
+            marketplace_id = sqp_marketplace(card["store"], settings.spapi_region)
+        except (WrongRegion, UnknownStore) as exc:
+            skip_job = f"sqp_skipped:{slug}"
+            if _hours_since(ledger.job_last_run(skip_job)) >= 6 * 24:
+                act.emit("warn", "Skipped the weekly Amazon report for this product", detail=str(exc), product=slug)
+                ledger.set_job_run(skip_job)
+            continue
+        try:
             client = client or SpApiClient(creds)
             act.emit("info", f"Asking Amazon for last week's Search Query Performance ({card['asin']})", product=slug)
-            path, n = fetch_sqp(client, settings.spapi_marketplace_id, card["asin"], settings.products_dir / slug)
+            path, n = fetch_sqp(client, marketplace_id, card["asin"], settings.products_dir / slug)
             ledger.set_job_run(job)
             act.emit("info", f"Got {n} searches with your impressions, clicks and sales from Amazon", product=slug)
         except SpApiError as exc:
@@ -739,7 +770,7 @@ def write_status(settings: Settings, ledger: Ledger, results: dict[str, tuple[st
     lines += [f"AI spending: ${total:.4f} of ${settings.budget_total_usd:.2f} total limit; "
               f"today ${day:.4f} of ${settings.budget_daily_usd:.2f}.", ""]
     if settings.stop_file.exists():
-        lines += ["**Paused** (STOP file). Run `amazon_agent resume` to continue.", ""]
+        lines += ["**Paused** (STOP file). Run `agent.bat resume` to continue.", ""]
     lines += ["| Product | State | Next / message |", "|---|---|---|"]
     for slug in list_products(settings):
         state, msg = results.get(slug) or last_known_state(ledger, slug)
@@ -773,6 +804,12 @@ def run_all(settings: Settings, ledger: Ledger, llm: LLM | None, products: list[
             mode: str = "manual", say: Callable[[str], None] = lambda m: None) -> dict[str, tuple[str, str]]:
     settings.ensure_dirs()
     with SingleInstanceLock(settings.state_dir / "agent.lock"):
+        try:   # temp files a crash or power cut left behind (only '.1a2b3c4d.tmp' names older than a day)
+            removed = remove_stale_temp_files(settings.data_dir)
+            if removed:
+                log.info("removed %d leftover temp file(s) from an earlier crash", removed)
+        except Exception as exc:
+            log.warning("could not clean up leftover temp files: %s", exc)
         interrupted = ledger.mark_runs_interrupted()
         unknown = ledger.stale_reservations_to_unknown()
         if interrupted:

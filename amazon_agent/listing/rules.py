@@ -14,8 +14,8 @@ from ..stores import StoreRules
 from ..textutil import (
     WORD_CHARS,
     contains_phrase,
+    emoji_labels,
     find_asins,
-    is_emoji_or_symbol,
     norm_text,
     number_cores,
     stopwords,
@@ -149,9 +149,9 @@ def _check_common(rep: Report, fld: str, text: str, ctx: dict, *, subjective_lev
 
 
 def _emoji_issue(rep: Report, fld: str, text: str, level: str) -> None:
-    bad = sorted({ch for ch in text if is_emoji_or_symbol(ch)})
+    bad = emoji_labels(text)   # whole emoji as typed; invisible marks named in words
     if bad:
-        rep.add(level, fld, "symbols", "emoji or decorative symbols: " + " ".join(bad))
+        rep.add(level, fld, "symbols", "emoji or decorative symbols: " + ", ".join(bad))
 
 
 def check_listing(listing: dict, card: dict, store: StoreRules, other_brands: list[str] | None = None) -> Report:

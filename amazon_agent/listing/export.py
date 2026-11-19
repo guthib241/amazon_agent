@@ -36,10 +36,13 @@ def paste_ready(v: dict, store: StoreRules, brand: str, version: str) -> str:
 def review_report(*, product: str, version: str, store: StoreRules, brand: str, variants: list[dict], plan: dict,
                   review: dict | None, excluded: list[dict], cost_note: str) -> str:
     out = [f"# Draft {version} for {product} ({store.domain})", "",
-           "Pick one variant with `amazon_agent approve " + product + "`. Variants with errors cannot be approved.", ""]
+           "Pick one variant with `agent.bat approve " + product + "`. Variants with errors cannot be approved.", ""]
     if review:
-        out += [f"**Final review ({review.get('model', 'Opus')}):** recommends **{review.get('recommended')}**. "
-                f"{review.get('reason', '')}", ""]
+        if str(review.get("recommended") or "").strip().lower() == "none":
+            verdict = "found **serious problems in every draft**."
+        else:
+            verdict = f"recommends **{review.get('recommended')}**."
+        out += [f"**Final review ({review.get('model', 'Opus')}):** {verdict} {review.get('reason', '')}".rstrip(), ""]
     out += ["| Variant | Title chars | Backend bytes | Errors | Warnings | Status |", "|---|---|---|---|---|---|"]
     for v in variants:
         r = v["report"]

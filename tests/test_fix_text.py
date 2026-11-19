@@ -193,7 +193,7 @@ def test_keycap_promo_and_subjective_words_are_still_caught():
 
 
 def test_autofix_dedupes_word_after_removed_emoji():
-    # Autofix takes out the emoji but leaves its U+FE0F; the word after it must still count as the same word.
+    # Autofix takes out the emoji and its U+FE0F; the word after it must still count as the same word.
     bad = dict(LISTING_UK, title="Trailo \u2714\ufe0fBottle Insulated Bottle, Steel Bottle")
     fixed, notes = autofix(bad, CARD, UK, [])
     assert "word_repeat" not in codes(check_listing(fixed, CARD, UK)), fixed["title"]

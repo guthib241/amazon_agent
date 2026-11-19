@@ -11,7 +11,7 @@ import re
 
 from ..product.card import normalise
 from ..stores import StoreRules
-from ..textutil import WORD_CHARS, contains_phrase, is_emoji_or_symbol, norm_text, stopwords, word_bounded
+from ..textutil import WORD_CHARS, contains_phrase, norm_text, stopwords, strip_symbols, word_bounded
 from .rules import PROMO_PHRASES, SUBJECTIVE_WORDS, TITLE_BANNED_CHARS, check_listing
 
 _TRAIL = re.compile(r"[\s,;:/\-–—&+]+$")
@@ -85,7 +85,7 @@ def autofix(v: dict, card: dict, store: StoreRules, other_brands: list[str]) -> 
     title = v.get("title", "")
     if ("title", "symbols") in codes or ("title", "banned_chars") in codes:
         rest = title[len(brand):] if title.startswith(brand) else title
-        cleaned = "".join(ch for ch in rest if ch not in TITLE_BANNED_CHARS and not is_emoji_or_symbol(ch))
+        cleaned = strip_symbols(rest, TITLE_BANNED_CHARS)   # a removed run becomes one space: words stay apart
         title = (brand + cleaned) if title.startswith(brand) else cleaned
         notes.append("removed characters that titles can't use")
     if ("title", "promo") in codes or ("title", "subjective") in codes:
@@ -109,7 +109,7 @@ def autofix(v: dict, card: dict, store: StoreRules, other_brands: list[str]) -> 
     if hl:
         new_hl, removed = _drop_phrases(hl, PROMO_PHRASES + SUBJECTIVE_WORDS) \
             if any(f == "item_highlights" and code in ("promo", "subjective") for f, code in codes) else (hl, [])
-        new_hl = "".join(ch for ch in new_hl if not is_emoji_or_symbol(ch))
+        new_hl = strip_symbols(new_hl).strip()
         if len(new_hl) > store.item_highlights_max_chars:
             new_hl = _cut(new_hl, store.item_highlights_max_chars)
         if new_hl != hl:
@@ -121,7 +121,7 @@ def autofix(v: dict, card: dict, store: StoreRules, other_brands: list[str]) -> 
         fld = f"bullets[{i}]"
         nb = b
         if (fld, "symbols") in codes:
-            nb = "".join(ch for ch in nb if not is_emoji_or_symbol(ch)).strip()
+            nb = strip_symbols(nb).strip()
         if (fld, "promo") in codes:
             nb, _ = _drop_phrases(nb, PROMO_PHRASES)
         if nb != b:

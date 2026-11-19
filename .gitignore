@@ -16,6 +16,8 @@ data/cache/
 data/logs/
 data/reports/
 data/STOP
+# temp files from safe saving (fsutil: ".<8 hex>.tmp" next to the file), left behind only by a crash
+data/**/.*.tmp
 
 # python
 __pycache__/

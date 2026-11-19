@@ -1,4 +1,4 @@
-"""Command line: python -m amazon_agent <command>. Run with no command for help."""
+"""Command line: agent.bat <command> (the shortcut that runs this package). Run with no command for help."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from . import __version__, ai_tasks
-from .config import ConfigError, HARD_CEILING_USD, load_settings
+from .config import ConfigError, HARD_CEILING_USD, load_settings, log_saved_settings_problems, saved_settings_problems
 from .crossproduct import overlap_report
 from .fsutil import AlreadyRunning, SingleInstanceLock, atomic_write_json, atomic_write_text, read_json
 from .ledger import Ledger
@@ -36,6 +36,8 @@ def _setup(args):
     settings = load_settings()
     settings.ensure_dirs()
     setup_logging(settings.logs_dir, console=not getattr(args, "unattended", False))
+    # Settings are read before the log file is open: a saved setting that was skipped is written to it now.
+    log_saved_settings_problems(settings.data_dir)
     ledger = Ledger(settings.ledger_path)
     llm = LLM(settings, ledger)
     return settings, ledger, llm
@@ -48,7 +50,7 @@ def _product_arg(settings, slug: str) -> str:
     matches = [p for p in products if p.startswith(slug)]
     if len(matches) == 1:
         return matches[0]
-    raise SystemExit(f"Unknown product '{slug}'. Products: {', '.join(products) or 'none yet (run: new)'}")
+    raise SystemExit(f"Unknown product '{slug}'. Products: {', '.join(products) or 'none yet (run: agent.bat new)'}")
 
 
 def cmd_new(args):
@@ -58,7 +60,7 @@ def cmd_new(args):
         slug = run_intake(settings.products_dir, llm, notes=notes)
     if slug:
         ledger.event("product_added", "product card saved", slug)
-        print(f"\nNext: python -m amazon_agent run {slug}")
+        print(f"\nNext: agent.bat run {slug}")
 
 
 def cmd_seeds(args):
@@ -85,7 +87,7 @@ def cmd_seeds(args):
         card["seed_words"] = kept
         save_card(pdir, card)
     ledger.event("seeds_confirmed", f"{len(kept)} seed terms", slug)
-    print(f"Saved {len(kept)} seed terms. Next: python -m amazon_agent run {slug}  (it writes DOWNLOAD_CHECKLIST.txt)")
+    print(f"Saved {len(kept)} seed terms. Next: agent.bat run {slug}  (it writes DOWNLOAD_CHECKLIST.txt)")
 
 
 def cmd_run(args):
@@ -110,7 +112,7 @@ def cmd_run(args):
         return 0
     if not args.unattended:
         if not results:
-            print("No products yet. Add one with: python -m amazon_agent new")
+            print("No products yet. Add one with: agent.bat new")
         print(f"\nStatus file: {settings.reports_dir / 'STATUS.md'}")
     return 0
 
@@ -125,7 +127,7 @@ def cmd_status(args):
     settings, ledger, _ = _setup(args)
     products = [_product_arg(settings, args.product)] if args.product else list_products(settings)
     if not products:
-        print("No products yet. Add one with: python -m amazon_agent new")
+        print("No products yet. Add one with: agent.bat new")
     for slug in products:
         card = load_card(settings.products_dir / slug)
         print(f"\n{slug}  ({card['brand']} | {card['store']} | {card['language']})")
@@ -168,7 +170,7 @@ def cmd_approve(args):
     pdir = settings.products_dir / slug
     version = latest_version(pdir)
     if not version:
-        raise SystemExit("No draft yet. Run: python -m amazon_agent run " + slug)
+        raise SystemExit("No draft yet. Run: agent.bat run " + slug)
     with SingleInstanceLock(settings.state_dir / "agent.lock"):
         approve_interactive(pdir, slug, version, ledger)
 
@@ -204,9 +206,9 @@ def cmd_export(args):
 
 def cmd_pause(args):
     settings, ledger, _ = _setup(args)
-    atomic_write_text(settings.stop_file, "Delete this file (or run: python -m amazon_agent resume) to let the agent continue.\n")
+    atomic_write_text(settings.stop_file, "Delete this file (or run: agent.bat resume) to let the agent continue.\n")
     ledger.event("paused", "seller paused the agent")
-    print("Paused. The agent stops at the next safe point and will not start new work until you run: resume")
+    print("Paused. The agent stops at the next safe point and will not start new work until you run: agent.bat resume")
 
 
 def cmd_resume(args):
@@ -223,7 +225,7 @@ def cmd_retry(args):
     if args.step and args.step not in STEP_NAMES:
         raise SystemExit(f"Unknown step. Steps: {', '.join(STEP_NAMES)}")
     ledger.reset_steps(slug, args.step)
-    print(f"Reset {'step ' + args.step if args.step else 'all steps'} for {slug}. Run: python -m amazon_agent run {slug}")
+    print(f"Reset {'step ' + args.step if args.step else 'all steps'} for {slug}. Run: agent.bat run {slug}")
 
 
 def cmd_list(args):
@@ -245,6 +247,8 @@ def cmd_doctor(args):
         print(f"  [X] settings: {exc}")
         return 1
     settings.ensure_dirs()
+    for problem in saved_settings_problems(settings.data_dir):
+        print(f"  [!] {problem}")
     env = settings.root / ".env"
     print(f"  [{'OK' if env.exists() else '!'}] .env file {'found' if env.exists() else 'missing (copy .env.example to .env)'}")
     print(f"  [{'OK' if settings.api_key else '!'}] AI key "

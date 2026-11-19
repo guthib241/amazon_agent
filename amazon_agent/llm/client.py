@@ -75,6 +75,19 @@ class _TransportNoAnswer(Exception):
     """No answer came back (timeout, connection lost). The call may or may not have been charged."""
 
 
+# A gateway in front of the AI service gave up waiting (504; 524 is Cloudflare's "a timeout occurred"). The request
+# had reached the AI service, which may still have answered it and charged for it, so these count like "no answer".
+_GATEWAY_TIMEOUTS = (504, 524)
+
+
+def _no_answer_from_gateway(exc) -> _TransportNoAnswer | None:
+    status = getattr(exc, "status_code", 0) or 0
+    if status in _GATEWAY_TIMEOUTS:
+        msg = str(getattr(exc, "message", "") or exc)
+        return _TransportNoAnswer(f"the connection timed out on the way (HTTP {status}): {msg}")
+    return None
+
+
 class AnthropicTransport:
     """Real calls through the official anthropic Python SDK. SDK retries are off; the client retries."""
 
@@ -91,7 +104,7 @@ class AnthropicTransport:
         except (a.APITimeoutError, a.APIConnectionError) as exc:
             raise _TransportNoAnswer(str(exc)) from exc
         except a.APIStatusError as exc:
-            raise _classify_status_error(a, exc) from exc
+            raise (_no_answer_from_gateway(exc) or _classify_status_error(a, exc)) from exc
         return _to_response(resp)
 
     # ---- half-price batch requests (Message Batches API)
@@ -102,7 +115,7 @@ class AnthropicTransport:
         except (a.APITimeoutError, a.APIConnectionError) as exc:
             raise _TransportNoAnswer(str(exc)) from exc
         except a.APIStatusError as exc:
-            raise _classify_status_error(a, exc) from exc
+            raise (_no_answer_from_gateway(exc) or _classify_status_error(a, exc)) from exc
         return batch.id
 
     def poll_batch(self, batch_id: str, custom_id: str):

@@ -26,6 +26,7 @@ def ui(tmp_path):
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
     yield app
+    app._stop.set()              # live streams end before the ledger closes (as serve() does)
     httpd.shutdown()
     httpd.server_close()
     app.ledger.close()

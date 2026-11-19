@@ -7,7 +7,9 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
+import stat
 import sys
 import time
 import uuid
@@ -40,6 +42,35 @@ def _open_temp(path: Path):
             return tmp, open(tmp, "xb")
         except FileExistsError:
             continue
+
+
+# The name _open_temp gives its temp files. Only files named exactly like this are ever cleaned up.
+_TEMP_NAME = re.compile(r"\.[0-9a-f]{8}\.tmp")
+
+
+def remove_stale_temp_files(root: Path, older_than_s: float = 86400) -> int:
+    """Delete temp files ('.1a2b3c4d.tmp') that a crash or power cut left behind in `root` and its subfolders,
+    if they are older than `older_than_s` seconds (a write in progress is never that old). Nothing else is
+    touched: no other names, no links, no folders outside `root`. Errors are skipped. Returns how many it deleted."""
+    root = Path(root)
+    cutoff = time.time() - older_than_s
+    isjunction = getattr(os.path, "isjunction", lambda p: False)   # Windows folder links (Python 3.12+)
+    removed = 0
+    for folder, subdirs, names in os.walk(root, onerror=lambda e: None, followlinks=False):
+        subdirs[:] = [d for d in subdirs if not isjunction(os.path.join(folder, d))]
+        for name in names:
+            if not _TEMP_NAME.fullmatch(name):
+                continue
+            p = os.path.join(folder, name)
+            try:
+                st = os.lstat(p)
+                if not stat.S_ISREG(st.st_mode) or st.st_mtime > cutoff:
+                    continue
+                os.unlink(p)
+                removed += 1
+            except OSError:
+                continue
+    return removed
 
 
 def _write_via_temp(path: Path, write) -> None:

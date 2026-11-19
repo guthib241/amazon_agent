@@ -169,22 +169,69 @@ def _read_ui_settings(data_dir: Path) -> dict:
 
 _warned_saved: set = set()
 
+# The names the Settings page uses, so a message points at the right place.
+UI_SETTING_NAMES = {
+    "model_fast": "AI model for sorting and grouping keywords", "model_main": "AI model for writing",
+    "model_strong": "AI model for hard cases and final review", "budget_total_usd": "Total spending limit",
+    "budget_daily_usd": "Daily spending limit", "share_keyword_text": "Send keyword text to the AI model",
+    "strong_review": "Final review of every draft set", "auto_seeds": "Accept suggested seed search terms",
+    "auto_approve": "Approve the best draft by itself", "auto_retry": "Retry failed steps",
+    "auto_run_on_files": "Run when I add keyword files", "batch_mode": "Half-price mode",
+    "watch_downloads": "Pick up my Seller Central downloads", "watch_folder": "Folder to watch",
+    "spapi_region": "Amazon region", "spapi_marketplace_id": "Amazon store",
+}
+
+
+def _check_saved_ui_settings(data_dir: Path) -> tuple[dict, list[tuple[str, object, ConfigError]]]:
+    """The saved settings that are still valid, and (key, value, problem) for each one that isn't.
+    The folder to watch is not checked here: a USB drive may be unplugged for now; the watcher skips it."""
+    out: dict = {}
+    bad: list[tuple[str, object, ConfigError]] = []
+    for k, v in _read_ui_settings(data_dir).items():
+        try:
+            out.update(validate_ui_settings({k: v}, check_folder=False))
+        except ConfigError as exc:
+            bad.append((k, v, exc))
+    return out, bad
+
+
+def _saved_problem_text(key: str, exc: ConfigError) -> str:
+    reason = str(exc).strip().rstrip(".")
+    return (f"Your saved setting '{UI_SETTING_NAMES.get(key, key)}' was skipped because it isn't valid any more "
+            f"({reason}). The agent uses the value from the .env file or the default instead. "
+            "Save it again in Settings to fix it.")
+
+
+def saved_settings_problems(data_dir: Path) -> list[str]:
+    """Plain-language messages for settings saved from the app that are skipped because they are no longer valid
+    (the same check load_settings does). Empty when every saved setting is used."""
+    return [_saved_problem_text(k, exc) for k, _, exc in _check_saved_ui_settings(data_dir)[1]]
+
+
+def _log_saved_problems(data_dir: Path, bad: list[tuple[str, object, ConfigError]]) -> None:
+    if not get_logger().handlers:
+        # The log file isn't open yet (logs.setup_logging adds it): log_saved_settings_problems writes it once it is.
+        return
+    for k, v, exc in bad:
+        mark = (str(data_dir), k, repr(v))
+        if mark not in _warned_saved:
+            _warned_saved.add(mark)
+            log.warning("%s", _saved_problem_text(k, exc))
+
+
+def log_saved_settings_problems(data_dir: Path) -> None:
+    """Write each skipped saved setting to the log, once per process. Call it after logging is set up: settings
+    are read before the log file can be opened, so their warnings wait until then and reach data/logs/agent.log."""
+    _log_saved_problems(data_dir, _check_saved_ui_settings(data_dir)[1])
+
 
 def _load_saved_ui_settings(data_dir: Path) -> dict:
     """Settings saved from the UI, checked one by one. A value that was fine when it was saved but isn't any
     more (a model whose price was removed in an update, a hand-edited file) is skipped with a warning, so the
     .env value or the default is used and every command (and the control panel, to fix it) still starts.
     The folder to watch is not checked here: a USB drive may be unplugged for now; the watcher skips it."""
-    out: dict = {}
-    for k, v in _read_ui_settings(data_dir).items():
-        try:
-            out.update(validate_ui_settings({k: v}, check_folder=False))
-        except ConfigError as exc:
-            mark = (str(data_dir), k, repr(v))
-            if mark not in _warned_saved:
-                _warned_saved.add(mark)
-                log.warning("Saved setting %s was skipped (%s); using the .env value or the default instead. "
-                            "Save it again in Settings to fix it.", k, exc)
+    out, bad = _check_saved_ui_settings(data_dir)
+    _log_saved_problems(data_dir, bad)
     return out
 
 

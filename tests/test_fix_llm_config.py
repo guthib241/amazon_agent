@@ -369,7 +369,7 @@ def test_unplugged_watch_folder_cli_status_still_works(tmp_path):
     usb.mkdir()
     save_ui_settings(tmp_path / "d", {"watch_downloads": True, "watch_folder": str(usb)})
     usb.rmdir()
-    keep = ("PATH", "SYSTEMROOT", "HOME", "USERPROFILE", "TEMP", "TMP")
+    keep = ("PATH", "SYSTEMROOT", "HOME", "USERPROFILE", "TEMP", "TMP", "PYTHONDONTWRITEBYTECODE")
     env = {k: v for k, v in os.environ.items() if k in keep}
     env.update(AMAZON_AGENT_DATA_DIR=str(tmp_path / "d"), AMAZON_AGENT_NO_KEYSTORE="1", PYTHONIOENCODING="utf-8")
     r = subprocess.run([sys.executable, "-m", "amazon_agent", "status"], cwd=Path(__file__).resolve().parent.parent,

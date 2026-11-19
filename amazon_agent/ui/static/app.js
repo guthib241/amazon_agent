@@ -2,7 +2,15 @@
 "use strict";
 (() => {
   const S = { state: null, stores: null, lastId: 0, acts: [], es: null, live: null, feeds: new Set(),
-              connected: false, dismissed: new Set(), routeKey: "" };
+              connected: false, dismissed: new Set(), routeKey: "",
+              gen: 0,            // goes up on every page change; async page code checks it after each await
+              fatal: null,       // the agent's own message when /api/state fails (e.g. a settings problem)
+              down: false,       // the agent window can't be reached at all
+              inboxPick: {},     // product chosen for each Downloads-inbox file, kept across redraws
+              starting: false };
+  const MAX_UPLOAD = 50 * 1024 * 1024;   // same limit as the server
+  const TOO_BIG = "That file is bigger than 50 MB.";
+  const chars = s => [...(s || "")].length;   // counts characters like the server's len(), not UTF-16 units
 
   // ------------------------------------------------------------------ DOM helpers
   function h(tag, props, ...kids) {
@@ -94,12 +102,13 @@
     if (o.method !== "GET") o.headers["X-Agent"] = "1";
     let r;
     try { r = await fetch(path, o); }
-    catch { throw new Error("Can't reach the agent window. Is it still open?"); }
+    catch { const e = new Error("Can't reach the agent window. Is it still open?"); e.network = true; throw e; }
     let data = null;
     try { data = await r.json(); } catch { /* not json */ }
     if (!r.ok) {
-      const e = new Error((data && data.error) || `Request failed (${r.status})`);
-      e.data = data; throw e;
+      const e = new Error((data && data.error) ||
+        (r.status === 401 ? "This page is from an older start of the agent. Open it again from the link in the agent window." : `Request failed (${r.status})`));
+      e.data = data; e.status = r.status; throw e;
     }
     return data;
   }
@@ -111,18 +120,29 @@
     $("#toast").append(t);
     setTimeout(() => t.remove(), err ? 6000 : 3000);
   }
+  // buttons: { text, cls, run(close), busy: "label while it runs" } or a ready-made Node.
+  // A button with `busy` is disabled while its run() is going; any error run() throws shows inside the modal.
   function modal(title, body, buttons) {
     const back = h("div", { class: "modal-back" });
-    const close = () => back.remove();
+    // Escape is caught on the document: a button that is disabled while it works drops the keyboard focus.
+    const onKey = e => { if (e.key === "Escape" && back === $("#modal-root").lastElementChild) close(); };
+    const close = () => { back.remove(); document.removeEventListener("keydown", onKey); };
+    document.addEventListener("keydown", onKey);
+    const err = h("p", { class: "small modal-err", role: "alert" });
     const box = h("div", { class: "modal", role: "dialog", "aria-modal": "true", "aria-label": title },
-      h("h2", { text: title }), body,
-      h("div", { class: "actions" }, buttons.map(b => h("button", {
-        class: "btn " + (b.cls || ""), onclick: () => b.run ? b.run(close) : close() }, b.text))));
+      h("h2", { text: title }), body, err,
+      h("div", { class: "actions" }, buttons.map(b => b instanceof Node ? b : h("button", {
+        class: "btn " + (b.cls || ""), onclick: async e => {
+          if (!b.run) return close();
+          const btn = e.currentTarget;
+          err.textContent = "";
+          try { await (b.busy ? busy(btn, b.busy, () => b.run(close)) : b.run(close)); }
+          catch (x) { err.textContent = x.message; if (btn.isConnected) btn.focus(); }
+        } }, b.text))));
     back.addEventListener("click", e => { if (e.target === back) close(); });
-    back.addEventListener("keydown", e => { if (e.key === "Escape") close(); });
     back.append(box);
     $("#modal-root").append(back);
-    const first = box.querySelector("input, textarea, button.primary, button");
+    const first = box.querySelector("input, textarea, select") || box.querySelector("button.primary") || box.querySelector("button");
     if (first) first.focus();
     return close;
   }
@@ -148,25 +168,41 @@
     }
     if (st.last_error && (!prev.last_error || prev.last_error.id !== st.last_error.id)) notify("amazon_agent needs attention", st.last_error.text);
   }
+  // Pass the button itself (e.currentTarget, never e.target: a click on its icon targets the icon).
   async function busy(btn, label, fn) {
-    const old = btn.textContent;
+    const old = [...btn.childNodes];   // keeps the icon, not only the text
     btn.disabled = true; btn.textContent = label;
     try { return await fn(); }
-    finally { btn.disabled = false; btn.textContent = old; }
+    finally { btn.disabled = false; btn.replaceChildren(...old); }
   }
 
   // ------------------------------------------------------------------ live connection
+  let lastBeat = 0;
   function connect() {
     if (S.es) S.es.close();
     const es = new EventSource("/api/stream" + (S.lastId ? `?after=${S.lastId}` : ""));
     S.es = es;
-    es.addEventListener("state", e => onState(JSON.parse(e.data)));
+    lastBeat = Date.now();
+    es.addEventListener("state", e => { lastBeat = Date.now(); onState(JSON.parse(e.data)); });
     es.addEventListener("activity", e => onActivity(JSON.parse(e.data)));
     es.onopen = () => { S.connected = true; renderBanner(); };
     es.onerror = () => {
       S.connected = false; renderBanner(); es.close();
+      probe();
       setTimeout(connect, 2500);
     };
+  }
+  // The agent sends its state every 2 s. If none comes for a while the stream is stuck (for example the agent
+  // hit an error after opening it): treat it like a dropped connection, so probe() can show why.
+  setInterval(() => { if (S.es && S.es.readyState !== EventSource.CLOSED && Date.now() - lastBeat > 12000) S.es.onerror(); }, 2000);
+  // The live stream can't say why it stopped. Ask for the state once: a server error (for example a broken
+  // settings file) comes back with the agent's own plain message, which the banner then shows.
+  async function probe() {
+    let st = null;
+    try { st = await api("/api/state"); }
+    catch (e) { S.fatal = e.network ? null : e.message; S.down = Boolean(e.network); }
+    if (st) onState(st);
+    renderBanner();
   }
   function onActivity(row) {
     if (row.id <= S.lastId) return;
@@ -179,7 +215,7 @@
     const first = !S.state;
     alertOnChange(S.state, st);
     S.state = st;
-    S.connected = true;
+    S.connected = true; S.fatal = null; S.down = false;
     if (first) { route(); return; }
     updateLive();
   }
@@ -198,7 +234,7 @@
     const box = $("#side-status");
     box.replaceChildren(
       h("div", { class: "row" }, h("span", { class: "dot " + ai[0] }), ai[1]),
-      h("div", { class: "row" }, h("span", { class: "dot ok" }), "Sandbox on"),
+      h("div", { class: "row" }, h("span", { class: "dot " + (sandboxOn(st) ? "ok" : "warn") }), sandboxOn(st) ? "Sandbox on" : "Sandbox off"),
       h("div", { class: "row" }, h("span", { class: "dot " + (autoOn(st) ? "clay" : "") }), autoOn(st) ? "Auto mode on" : "Auto mode off"),
       h("div", { class: "row" }, h("span", { class: "dot " + (st.schedule.installed ? "ok" : "") }),
         st.schedule.installed ? "Scheduled" : "Not scheduled"),
@@ -211,7 +247,8 @@
     const run = st.run;
     if (st.paused) {
       box.replaceChildren(h("span", { class: "chip" }, icon("pause"), run.live ? "Pausing…" : "Paused"),
-        h("button", { class: "btn primary", onclick: e => busy(e.target, "Resuming…", async () => { await post("/api/resume"); toast("Resumed"); }) }, "Resume"));
+        h("button", { class: "btn primary", onclick: e => busy(e.currentTarget, "Resuming…", async () => {
+          try { await post("/api/resume"); toast("Resumed"); } catch (err) { toast(err.message, true); } }) }, "Resume"));
       return;
     }
     if (run.live) {
@@ -220,7 +257,8 @@
       box.replaceChildren(
         h("span", { class: "chip live" }, h("span", { class: "pulse" }), step,
           since ? h("span", { class: "faint num", "data-since": since }, "") : null),
-        h("button", { class: "btn", onclick: e => busy(e.target, "Pausing…", async () => { await post("/api/pause"); toast("The agent stops at the next safe point"); }) }, "Pause"));
+        h("button", { class: "btn", onclick: e => busy(e.currentTarget, "Pausing…", async () => {
+          try { await post("/api/pause"); toast("The agent stops at the next safe point"); } catch (err) { toast(err.message, true); } }) }, "Pause"));
       tick();
       return;
     }
@@ -230,35 +268,57 @@
       est && est.calls ? h("span", { class: "faint small", title: est.based_on_history ? "Based on what your runs have cost so far" : "Typical cost; gets more exact after a few runs" },
         `Next run about ${money(est.usd)}`) : null,
       h("span", { class: "chip" }, last && last.finished_at ? `Last run ${shortTime(last.finished_at)}` : "Ready"),
-      h("button", { class: "btn primary", disabled: st.products.length ? null : true,
-        onclick: e => busy(e.target, "Starting…", startRun) }, icon("play"), "Run now"));
+      h("button", { class: "btn primary", disabled: st.products.length && !S.starting ? null : true,
+        onclick: e => busy(e.currentTarget, "Starting…", startRun) }, icon("play"), "Run now"));
   }
   const AUTO_KEYS = ["auto_seeds", "auto_approve", "auto_retry", "auto_run_on_files"];
   const autoOn = st => AUTO_KEYS.some(k => st.settings[k]);
+  const sandboxOn = st => Boolean(st.sandbox && st.sandbox.ui && st.sandbox.ui.on);
+  const workerHosts = () => ((S.state.sandbox && S.state.sandbox.worker && S.state.sandbox.worker.network) || []);
+  const hostsLine = () => { const n = workerHosts(); return n.length ? `The agent's sandbox can reach only ${n.join(", ")} and refuses every other address.`
+    : "The agent's sandbox refuses every internet address."; };
   async function startRun(product) {
+    if (S.starting) return;   // the run buttons are redrawn every 2 s; don't let a fresh one send a second start
+    S.starting = true;
     try {
       await post("/api/run", typeof product === "string" ? { product } : {});
       toast("Run started");
     } catch (e) { toast(e.message, true); }
+    finally { S.starting = false; renderRunControls(); }
   }
   function renderBanner() {
     const box = $("#banner"); const st = S.state;
-    if (!st) return;
-    if (!S.connected) {
-      box.replaceChildren(h("div", { class: "banner warn" }, icon("alert"), h("div", { class: "t" },
+    const out = [];
+    if (S.fatal) {
+      out.push(h("div", { class: "banner" }, icon("alert"), h("div", { class: "t" },
+        h("b", { text: S.fatal }),
+        h("span", { text: "The agent tries again every few seconds. If the message doesn't go away, close the agent window and double-click Start amazon_agent.bat." }))));
+    } else if (!S.connected && (st || S.down)) {
+      out.push(h("div", { class: "banner warn" }, icon("alert"), h("div", { class: "t" },
         h("b", { text: "Lost connection to the agent window" }),
         h("span", { text: "Reconnecting by itself. If it doesn't come back, double-click Start amazon_agent.bat." }))));
-      return;
+    }
+    const loading = $("#page .loading");
+    if (loading) loading.textContent = S.fatal ? "The agent couldn't load. The message above says why." : "Connecting to the agent…";
+    if (!st) { box.replaceChildren(...out); return; }
+    const warns = st.settings_warnings || [];
+    if (warns.length) {
+      out.push(h("div", { class: "banner warn" }, icon("alert"), h("div", { class: "t" },
+        h("b", { text: "Some settings you saved in the app were skipped" }),
+        warns.map(w => h("span", { style: "display:block", text: w }))),
+        h("a", { class: "btn small", href: "#/settings" }, "Open settings")));
     }
     const err = st.last_error;
-    if (!err || S.dismissed.has(err.id)) { box.replaceChildren(); return; }
-    const keyIssue = /API key|credit|refused/i.test(err.text + " " + (err.detail || ""));
-    box.replaceChildren(h("div", { class: "banner" }, icon("alert"), h("div", { class: "t" },
-      h("b", { text: err.text }),
-      err.detail ? h("span", { text: err.detail }) : null,
-      h("span", { class: "faint", text: ` ${shortTime(err.ts)}` })),
-      keyIssue ? h("a", { class: "btn small", href: "#/settings" }, "Open settings") : null,
-      h("button", { class: "btn small ghost", onclick: () => { S.dismissed.add(err.id); renderBanner(); } }, "Dismiss")));
+    if (S.connected && err && !S.dismissed.has(err.id)) {
+      const keyIssue = /API key|credit|refused/i.test(err.text + " " + (err.detail || ""));
+      out.push(h("div", { class: "banner" }, icon("alert"), h("div", { class: "t" },
+        h("b", { text: err.text }),
+        err.detail ? h("span", { text: err.detail }) : null,
+        h("span", { class: "faint", text: ` ${shortTime(err.ts)}` })),
+        keyIssue ? h("a", { class: "btn small", href: "#/settings" }, "Open settings") : null,
+        h("button", { class: "btn small ghost", onclick: () => { S.dismissed.add(err.id); renderBanner(); } }, "Dismiss")));
+    }
+    box.replaceChildren(...out);
   }
   function tick() {
     const now = Date.now();
@@ -273,7 +333,7 @@
     if (!S.state) return;
     const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
     const page = parts[0] || "home";
-    S.live = null; S.feeds.clear();
+    S.gen++; S.live = null; S.feeds.clear();
     document.querySelectorAll(".nav a").forEach(a => a.classList.toggle("on", a.dataset.nav === page ||
       (page === "product" && a.dataset.nav === "products")));
     renderSide(); renderRunControls(); renderBanner();
@@ -325,8 +385,8 @@
   }
   function nextButton(p, next, small = false) {
     const cls = "btn " + (small ? "small" : "primary");
-    if (next.action === "run") return h("button", { class: cls, disabled: S.state.run.live || S.state.paused ? true : null,
-      onclick: e => busy(e.target, "Starting…", () => startRun(p.slug)) }, next.text);
+    if (next.action === "run") return h("button", { class: cls, disabled: S.state.run.live || S.state.paused || S.starting ? true : null,
+      onclick: e => busy(e.currentTarget, "Starting…", () => startRun(p.slug)) }, next.text);
     if (next.page) return h("a", { class: cls, href: `#/${next.page}` }, next.text);
     return h("a", { class: cls, href: `#/product/${p.slug}/${next.tab}` }, next.text);
   }
@@ -420,7 +480,7 @@
     crumb({ text: "Welcome" });
     const input = h("input", { type: "password", placeholder: "sk-ant-…", autocomplete: "off", spellcheck: "false", "aria-label": "Anthropic API key" });
     const msg = h("p", { class: "small muted" });
-    const save = h("button", { class: "btn primary", onclick: e => busy(e.target, "Testing the key…", async () => {
+    const save = h("button", { class: "btn primary", onclick: e => busy(e.currentTarget, "Testing the key…", async () => {
       msg.className = "small muted"; msg.textContent = "";
       try {
         const r = await post("/api/key", { key: input.value, test: true });
@@ -438,7 +498,7 @@
       msg,
       h("ul", { class: "promise" },
         h("li", {}, icon("shield"), `Stored in ${S.state.key.secure_store ? S.state.key.store_name : "your .env file"} on this PC. It never appears on screen again.`),
-        h("li", {}, icon("shield"), "Sent only to api.anthropic.com. The agent's sandbox blocks every other address."),
+        h("li", {}, icon("shield"), `Sent only to api.anthropic.com. ${hostsLine()}`),
         h("li", {}, icon("shield"), `Spending stops before it could pass $${S.state.budget.limit.toFixed(0)}. A test costs well under a cent.`))));
     input.addEventListener("keydown", e => { if (e.key === "Enter") save.click(); });
     input.focus();
@@ -474,14 +534,17 @@
     if (!st.key.set) items.push(h("li", {}, h("div", { class: "what" }, h("b", { text: "Add your API key" }),
       h("span", { class: "muted small", text: "Needed for sorting keywords and writing drafts" })), h("a", { class: "btn small", href: "#/settings" }, "Settings")));
     for (const it of st.inbox || []) {
-      const sel = h("select", { style: "width:auto;max-width:220px" }, h("option", { value: "", text: "Choose a product" }),
+      const sel = h("select", { style: "width:auto;max-width:220px", "aria-label": `Product for ${it.name}` }, h("option", { value: "", text: "Choose a product" }),
         st.products.map(p => h("option", { value: p.slug, text: p.product_name || p.slug })));
+      sel.value = S.inboxPick[it.id] || "";   // the panel is redrawn when the inbox changes; keep the seller's choice
+      sel.addEventListener("change", () => { S.inboxPick[it.id] = sel.value; });
       items.push(h("li", {}, h("div", { class: "what" }, h("b", { text: `New file: ${it.name}` }),
         h("span", { class: "muted small", text: `${it.kind_name}, ${it.rows} keywords, found in your Downloads folder` })),
         h("div", { class: "actions", style: "margin:0;flex-wrap:nowrap" }, sel,
           h("button", { class: "btn small", onclick: async e => { if (!sel.value) { toast("Choose a product first", true); return; }
-            await busy(e.target, "Adding…", async () => { try { await post("/api/inbox", { id: it.id, slug: sel.value }); toast("Added"); } catch (err) { toast(err.message, true); } }); } }, "Add"),
-          h("button", { class: "btn small ghost", onclick: async () => { await post("/api/inbox", { id: it.id, slug: null }); toast("Ignored"); } }, "Ignore"))));
+            await busy(e.currentTarget, "Adding…", async () => { try { await post("/api/inbox", { id: it.id, slug: sel.value }); toast("Added"); } catch (err) { toast(err.message, true); } }); } }, "Add"),
+          h("button", { class: "btn small ghost", onclick: e => busy(e.currentTarget, "Ignoring…", async () => {
+            try { await post("/api/inbox", { id: it.id, slug: null }); toast("Ignored"); } catch (err) { toast(err.message, true); } }) }, "Ignore"))));
     }
     for (const p of st.products) {
       if (p.error || !p.next || p.next.action === "run") continue;
@@ -505,6 +568,7 @@
         h("div", { class: "panel-head" }, h("h3", { text: "Live activity" }), h("a", { href: "#/activity", class: "small" }, "All activity")),
         feedEl));
     S.feeds.add(new Feed(feedEl, { limit: 60 }));
+    let spend = null, needs = null, needsSig = "";
     const draw = () => {
       const s = S.state;
       const last = s.run.last_run;
@@ -517,7 +581,19 @@
         h("h2", { text: "Add your first product" }),
         h("p", { class: "muted", text: "Tell the agent about one product: brand, store and what it is. It takes about five minutes." }),
         h("a", { class: "btn primary", href: "#/new" }, "New product")));
-      cols.replaceChildren(spendingPanel(), needsPanel());
+      const sp = spendingPanel();
+      if (spend) spend.replaceWith(sp); else cols.append(sp);
+      spend = sp;
+      // "Waiting for you" holds the inbox product pickers: redraw it only when what it lists changed, and never
+      // while the seller has a picker open (focused), or the open list would close under their mouse.
+      const sig = JSON.stringify([s.key.set, s.inbox || [], s.products.map(p => [p.slug, p.product_name, p.error || "", p.next])]);
+      const a = document.activeElement;
+      const picking = needs && a && a.tagName === "SELECT" && needs.contains(a);
+      if (!needs || (sig !== needsSig && !picking)) {
+        const np = needsPanel();
+        if (needs) needs.replaceWith(np); else cols.append(np);
+        needs = np; needsSig = sig;
+      }
       tick();
     };
     draw();
@@ -550,35 +626,58 @@
 
   // ---------------- product page
   async function pageProduct(root, slug, tab) {
+    const gen = S.gen;   // if the seller moves to another page while this loads, don't touch the new page
     let d;
     try { d = await api(`/api/products/${encodeURIComponent(slug)}`); }
-    catch (e) { root.append(h("div", { class: "panel" }, h("p", { text: e.message }))); return; }
+    catch (e) {
+      if (gen !== S.gen) return;
+      const failed = h("div", { class: "panel" }, h("p", { text: e.message }));
+      root.append(failed);
+      return storeFixer(failed, slug, gen);
+    }
+    if (gen !== S.gen) return;
     crumb({ text: "Products", href: "#/products" }, { text: d.card.product_name });
     const tabs = [["overview", "Overview"], ["files", "Keyword files"], ["keywords", "Keywords"], ["drafts", "Drafts"], ["history", "History"], ["card", "Product card"]];
     const trackBox = h("div");
     const body = h("div");
+    const note = h("div", { class: "refresh-note", role: "status", hidden: true },
+      h("span", { text: "New results are ready. Save your changes first, or press Refresh to see them now." }));
     root.append(
       h("div", { class: "page-head" }, h("div", {}, h("h1", { text: d.card.product_name }),
         h("p", { text: `${d.card.brand} on ${d.card.store}, written in ${d.summary.language_name}` })),
-        h("button", { class: "btn", disabled: S.state.run.live ? true : null, onclick: e => busy(e.target, "Starting…", () => startRun(slug)) }, icon("play"), "Run this product")),
+        h("button", { class: "btn", disabled: S.state.run.live ? true : null, onclick: e => busy(e.currentTarget, "Starting…", () => startRun(slug)) }, icon("play"), "Run this product")),
       trackBox,
       h("nav", { class: "tabs" }, tabs.map(([k, t]) => h("a", { href: `#/product/${slug}/${k}`, class: k === tab ? "on" : null, text: t }))),
-      body);
+      note, body);
     const sig = () => { const p = S.state.products.find(x => x.slug === slug); return p ? p.steps.map(s => s.status).join() + p.latest_version : ""; };
     let lastSig = sig();
     const drawTracker = () => { const p = S.state.products.find(x => x.slug === slug); if (p) trackBox.replaceChildren(tracker(p, { title: false })); tick(); };
     drawTracker();
     const tabsFn = { overview: tabOverview, files: tabFiles, keywords: tabKeywords, drafts: tabDrafts, history: tabHistory, card: tabCard };
+    // Anything typed or chosen in the tab (or an editor opened) marks it unsaved: new results then wait behind
+    // the "Refresh" note instead of wiping the seller's input. Saving or Refresh reloads and clears the mark.
+    // A file picker isn't unsaved input: the file is sent at once (or refused when too big).
+    const markDirty = e => { if (e.target.type !== "file") body.dataset.dirty = "1"; };
+    body.addEventListener("input", markDirty);
+    body.addEventListener("change", markDirty);
     const reload = async () => {
-      d = await api(`/api/products/${encodeURIComponent(slug)}`);
+      let nd;
+      try { nd = await api(`/api/products/${encodeURIComponent(slug)}`); }
+      catch (e) { if (gen === S.gen) toast(e.message, true); return; }
+      if (gen !== S.gen) return;
+      d = nd; delete body.dataset.dirty; note.hidden = true;
       body.replaceChildren();
       (tabsFn[tab] || tabOverview)(body, d, slug, reload);
     };
+    note.append(h("button", { class: "btn small", onclick: e => busy(e.currentTarget, "Loading…", reload) }, "Refresh"));
     (tabsFn[tab] || tabOverview)(body, d, slug, reload);
     S.live = () => {
       drawTracker();
       const now = sig();
-      if (now !== lastSig) { lastSig = now; if (tab !== "card") reload().catch(() => {}); }
+      if (now !== lastSig) {
+        lastSig = now;
+        if (body.dataset.dirty) note.hidden = false; else reload();
+      }
     };
   }
 
@@ -592,9 +691,10 @@
         h("td", { style: "width:28px" }, h("span", { class: "st " + cls }, icon(cls === "ok" ? "check" : cls === "err" ? "x" : cls === "wait" ? "clock" : "dash"))),
         h("td", { style: "width:200px" }, names[st.name]),
         h("td", { class: "muted", text: st.message || (st.status === "not_started" ? "Not started" : st.status.replace("_", " ")) }),
-        h("td", { style: "width:90px;text-align:right" }, cls === "err" ? h("button", { class: "btn small", onclick: async e => {
-          await busy(e.target, "…", () => post(`/api/products/${slug}/retry`, { step: st.name })); toast("Will retry on the next run"); reload();
-        } }, "Retry") : null));
+        h("td", { style: "width:90px;text-align:right" }, cls === "err" ? h("button", { class: "btn small", onclick: e => busy(e.currentTarget, "…", async () => {
+          try { await post(`/api/products/${slug}/retry`, { step: st.name }); toast("Will retry on the next run"); reload(); }
+          catch (err) { toast(err.message, true); }
+        }) }, "Retry") : null));
     })));
   }
 
@@ -605,7 +705,7 @@
     const seedsWaiting = p.steps.find(s => s.name === "seeds").status !== "done" && !d.missing.length;
     if (seedsWaiting || !d.card.seed_words.length) body.append(seedsEditor(d, slug, reload));
     else body.append(h("div", { class: "panel" }, h("div", { class: "panel-head" }, h("h3", { text: "Seed search terms" }),
-      h("button", { class: "btn small ghost", onclick: () => { body.replaceChildren(seedsEditor(d, slug, reload)); } }, "Change")),
+      h("button", { class: "btn small ghost", onclick: () => { body.dataset.dirty = "1"; body.replaceChildren(seedsEditor(d, slug, reload)); } }, "Change")),
       h("div", { class: "seeds" }, d.card.seed_words.map(s => h("span", { class: "tag", text: s })))));
     body.append(h("div", { class: "panel" }, h("h3", { text: "Steps" }), stepList(d, slug, reload)),
       h("p", { class: "faint small", style: "margin-top:14px", text: `Files for this product are in ${d.folder}` }));
@@ -630,12 +730,13 @@
       list,
       h("div", { class: "actions" }, add, h("button", { class: "btn", onclick: addIt }, "Add")),
       h("div", { class: "actions", style: "margin-top:14px" },
-        h("button", { class: "btn primary", onclick: e => busy(e.target, "Saving…", async () => {
+        h("button", { class: "btn primary", onclick: e => busy(e.currentTarget, "Saving…", async () => {
           try { await post(`/api/products/${slug}/seeds`, { seeds: [...chosen] }); toast("Seed terms saved. Run the agent to get your download checklist."); reload(); }
           catch (err) { toast(err.message, true); }
         }) }, "Save seed terms"),
-        h("button", { class: "btn", disabled: S.state.key.set ? null : true, onclick: e => busy(e.target, "Asking Sonnet…", async () => {
-          try { const r = await post(`/api/products/${slug}/seeds/suggest`); d.seed_suggestions = r.seeds; r.seeds.forEach(s => chosen.add(s.term)); draw(); }
+        h("button", { class: "btn", disabled: S.state.key.set ? null : true, onclick: e => busy(e.currentTarget, "Asking Sonnet…", async () => {
+          try { const r = await post(`/api/products/${slug}/seeds/suggest`); d.seed_suggestions = r.seeds; r.seeds.forEach(s => chosen.add(s.term)); draw();
+            list.dispatchEvent(new Event("change", { bubbles: true })); }   // new choices not saved yet: the tab keeps them
           catch (err) { toast(err.message, true); }
         }) }, "Suggest with AI"),
         h("span", { class: "faint small", text: "Suggestions cost about a cent." })));
@@ -645,15 +746,18 @@
     const input = h("input", { type: "file", multiple: true, accept: ".csv,.tsv,.txt,.xlsx,.xlsm", hidden: true });
     let kind = "poe";
     const send = async files => {
+      let sent = 0;
       for (const f of files) {
+        if (f.size > MAX_UPLOAD) { toast(`${f.name}: ${TOO_BIG}`, true); continue; }   // don't send it at all
+        sent++;
         try {
           await api(`/api/products/${slug}/files?kind=${kind}&name=${encodeURIComponent(f.name)}`, { body: f, raw: true, method: "POST" });
           toast(`Added ${f.name}`);
         } catch (e) { toast(`${f.name}: ${e.message}`, true); }
       }
-      reload();
+      if (sent) reload();
     };
-    input.addEventListener("change", () => send([...input.files]));
+    input.addEventListener("change", () => { const files = [...input.files]; input.value = ""; send(files); });
     const drops = Object.entries(d.file_kinds).map(([k, label]) => {
       const n = d.files.filter(f => f.kind === k).length;
       const el = h("button", { class: "drop", onclick: () => { kind = k; input.click(); } },
@@ -673,10 +777,10 @@
           h("td", { class: "muted num", text: `${Math.max(1, Math.round(f.size / 1024))} KB` }), h("td", { class: "muted", text: f.modified.replace("T", " ") }),
           h("td", { style: "text-align:right" }, h("button", { class: "btn small ghost danger", onclick: () => modal("Remove this file?",
             h("p", { class: "muted", text: `${f.name} is removed from this product. Keywords from it drop out on the next run.` }),
-            [{ text: "Cancel" }, { text: "Remove", cls: "primary", run: async close => { await post(`/api/products/${slug}/files/delete`, { path: f.path }); close(); toast("Removed"); reload(); } }]) }, "Remove"))))))) : null,
+            [{ text: "Cancel" }, { text: "Remove", cls: "primary", busy: "Removing…", run: async close => { await post(`/api/products/${slug}/files/delete`, { path: f.path }); close(); toast("Removed"); reload(); } }]) }, "Remove"))))))) : null,
       S.state.amazon.connected ? h("div", { class: "panel" }, h("h3", { text: "Get it from Amazon" }),
         h("p", { class: "muted", text: d.card.asin ? "Fetch last week's Search Query Performance for your ASIN now (it also happens weekly by itself)." : "Add your ASIN on the Product card tab to fetch Search Query Performance from Amazon." }),
-        d.card.asin ? h("button", { class: "btn", onclick: e => busy(e.target, "Asking Amazon…", async () => {
+        d.card.asin ? h("button", { class: "btn", onclick: e => busy(e.currentTarget, "Asking Amazon…", async () => {
           try { const r = await post(`/api/products/${slug}/sqp/fetch`); toast(`Got ${r.rows} searches from Amazon`); reload(); } catch (err) { toast(err.message, true); } }) }, "Get Search Query Performance") : null) : null,
       businessReportPanel(slug, reload),
       h("div", { class: "panel" }, h("h3", { text: "What to download" }),
@@ -688,6 +792,7 @@
     const file = h("input", { type: "file", accept: ".csv,.xlsx,.tsv,.txt", hidden: true });
     file.addEventListener("change", async () => {
       const f = file.files[0]; if (!f) return;
+      if (f.size > MAX_UPLOAD) { toast(TOO_BIG, true); file.value = ""; return; }   // don't send it at all
       try {
         const r = await api(`/api/products/${slug}/business_report?date=${day.value}&name=${encodeURIComponent(f.name)}`, { body: f, raw: true, method: "POST" });
         toast(`Saved: ${r.values.sessions ?? "?"} sessions, ${r.values.units_ordered ?? "?"} units`); reload();
@@ -727,12 +832,19 @@
     return h("div", { class: "fit" }, h("div", { class: "meter" + (n > limit ? " err" : "") }, i), h("span", { class: "num", text: `${n}/${limit} ${unit}` }));
   }
 
+  function reviewLine(rv) {
+    const why = rv.reason ? ` ${rv.reason}` : "";
+    if (rv.recommended === "none") return "The final review found serious problems in every draft." + why;
+    if (!rv.recommended) return rv.reason || "Pick the draft you like. Drafts that break a rule can't be approved.";
+    return `The final review recommends draft ${rv.recommended}.` + why;
+  }
+
   function tabDrafts(body, d, slug, reload) {
     if (!d.drafts) { body.append(h("div", { class: "panel" }, h("p", { class: "empty", text: "No drafts yet. They appear here after the agent's writing step." }))); return; }
     const dr = d.drafts, rv = dr.review;
     const approved = d.versions.filter(v => v.draft_version === dr.version);
     body.append(h("div", { class: "page-head" }, h("div", {}, h("h2", { text: `Draft ${dr.version}` }),
-      h("p", { text: (rv ? `The final review recommends draft ${rv.recommended}. ${rv.reason || ""}` : "Pick the draft you like. Drafts that break a rule can't be approved.")
+      h("p", { text: (rv ? reviewLine(rv) : "Pick the draft you like. Drafts that break a rule can't be approved.")
         + (dr.note ? ` Kept from the earlier drafts because your top keywords didn't change.` : "") })),
       approved.length ? h("span", { class: "tag ok", text: `You approved draft ${approved[approved.length - 1].variant}` }) : null));
     const enc = new TextEncoder();
@@ -747,7 +859,7 @@
           errs.length ? h("span", { class: "tag err", text: `${plural(errs.length, "rule problem")}` }) : h("span", { class: "tag ok", text: "Passes every rule" })),
         cov ? h("div", { title: cov.top_missing && cov.top_missing.length ? "Not covered yet: " + cov.top_missing.map(m => m.term).join(", ") : "" },
           h("div", { class: "lbl", text: "Keyword demand covered" }), coverMeter(cov)) : null,
-        h("div", {}, lblRow("Title", v.title), h("div", { class: "title-text", text: v.title }), fitMeter(v.title.length, d.limits.title, "characters")),
+        h("div", {}, lblRow("Title", v.title), h("div", { class: "title-text", text: v.title }), fitMeter(chars(v.title), d.limits.title, "characters")),
         v.item_highlights ? h("div", {}, lblRow("Item highlights", v.item_highlights), h("div", { class: "muted", text: v.item_highlights })) : null,
         h("div", {}, lblRow("Bullet points", (v.bullets || []).join("\n")), h("ul", {}, (v.bullets || []).map(b => h("li", { text: b })))),
         h("details", {}, h("summary", { class: "lbl", text: "Description" }), h("p", { class: "muted", text: v.description || "" }), v.description ? copyBtn(v.description) : null),
@@ -761,7 +873,7 @@
         h("div", { class: "actions" },
           h("button", { class: "btn " + (errs.length ? "" : "primary"), disabled: errs.length ? true : null,
             onclick: () => approveModal(dr.version, v, slug, reload) }, `Approve draft ${v.label}`),
-          h("button", { class: "btn ghost", onclick: () => card.replaceWith(draftEditor(dr.version, v, d, slug, reload)) }, "Edit")));
+          h("button", { class: "btn ghost", onclick: () => { body.dataset.dirty = "1"; card.replaceWith(draftEditor(dr.version, v, d, slug, reload)); } }, "Edit")));
       return card;
     })));
   }
@@ -778,13 +890,13 @@
     const result = h("div", { class: "small" });
     const listing = () => ({ title: title.value, item_highlights: hl.value, bullets: bullets.map(b => b.value), description: desc.value, backend: backend.value });
     const counts = () => {
-      titleCount.textContent = `${title.value.length}/${d.limits.title}`;
+      titleCount.textContent = `${chars(title.value)}/${d.limits.title}`;
       backendCount.textContent = `${enc.encode(backend.value).length}/${d.limits.backend} bytes`;
     };
     const show = r => {
       const e = r.report.errors, w = r.report.warnings;
       result.replaceChildren(
-        h("div", { class: e.length ? "" : "", style: `color:var(--${e.length ? "err" : "ok"})`, text: e.length ? `${plural(e.length, "rule problem")}` : "Passes every rule" }),
+        h("div", { style: `color:var(--${e.length ? "err" : "ok"})`, text: e.length ? `${plural(e.length, "rule problem")}` : "Passes every rule" }),
         h("div", { class: "muted", text: `Covers ${r.coverage.pct}% of keyword demand` }),
         h("ul", { class: "issues" }, e.map(x => h("li", { class: "e", text: `${x.field}: ${x.message}` })), w.map(x => h("li", { class: "w", text: `${x.field}: ${x.message}` }))));
     };
@@ -801,13 +913,14 @@
       bullets.map((b, i) => h("label", { class: "field" }, h("span", { text: `Bullet ${i + 1}` }), b)),
       h("label", { class: "field" }, h("span", { text: "Description" }), desc),
       h("label", { class: "field" }, h("span", {}, "Backend search terms ", backendCount), backend,
-        h("button", { class: "btn small", type: "button", onclick: async () => {
-          const r = await post(`/api/products/${slug}/drafts/check`, { listing: listing(), refill_backend: true });
-          backend.value = r.backend; counts(); show(r);
-        } }, "Refill with the best unused keywords")),
+        h("button", { class: "btn small", type: "button", onclick: e => busy(e.currentTarget, "Refilling…", async () => {
+          try { const r = await post(`/api/products/${slug}/drafts/check`, { listing: listing(), refill_backend: true });
+            backend.value = r.backend; counts(); show(r); }
+          catch (err) { toast(err.message, true); }
+        }) }, "Refill with the best unused keywords")),
       result,
       h("div", { class: "actions" },
-        h("button", { class: "btn primary", onclick: e => busy(e.target, "Saving…", async () => {
+        h("button", { class: "btn primary", onclick: e => busy(e.currentTarget, "Saving…", async () => {
           try { const r = await post(`/api/products/${slug}/drafts/save`, { version, base_label: v.label, listing: listing() });
             toast(`Saved as draft ${r.label}`); reload(); } catch (err) { toast(err.message, true); }
         }) }, "Save as my version"),
@@ -819,16 +932,18 @@
     modal(`Approve draft ${v.label}?`, h("div", {},
       h("p", { class: "muted", text: "You'll get the text to paste into Seller Central. The agent doesn't change anything on Amazon itself." }),
       h("label", { class: "field" }, h("span", { text: "Note" }), note)),
-      [{ text: "Cancel" }, { text: `Approve draft ${v.label}`, cls: "primary", run: async close => {
-        try {
-          const r = await post(`/api/products/${slug}/approve`, { version, label: v.label, note: note.value });
-          close();
-          const copy = h("button", { class: "btn", onclick: async () => { await navigator.clipboard.writeText(r.text); toast("Copied"); } }, icon("copy"), "Copy all");
-          modal("Approved. Paste this into Seller Central", h("div", {}, h("pre", { class: "paste", text: r.text }),
-            h("p", { class: "muted small", text: `Also saved to ${r.file}. After you paste it, mark it as published on the History tab.` })),
-            [{ text: "Done", run: c => { c(); reload(); } }]);
-          $(".modal .actions").prepend(copy);
-        } catch (e) { toast(e.message, true); }
+      // busy: the button is disabled while approving, so a double click can't approve twice.
+      // An error shows inside this dialog, which stays open.
+      [{ text: "Cancel" }, { text: `Approve draft ${v.label}`, cls: "primary", busy: "Approving…", run: async close => {
+        const r = await post(`/api/products/${slug}/approve`, { version, label: v.label, note: note.value });
+        close();
+        const copy = h("button", { class: "btn", onclick: async () => {
+          try { await navigator.clipboard.writeText(r.text); toast("Copied"); }
+          catch { toast("Couldn't copy. Select the text and press Ctrl+C.", true); }
+        } }, icon("copy"), "Copy all");
+        modal("Approved. Paste this into Seller Central", h("div", {}, h("pre", { class: "paste", text: r.text }),
+          h("p", { class: "muted small", text: `Also saved to ${r.file}. After you paste it, mark it as published on the History tab.` })),
+          [copy, { text: "Done", run: c => { c(); reload(); } }]);
       } }]);
   }
 
@@ -842,7 +957,7 @@
           h("td", { text: v.title }), h("td", { class: "muted", text: v.published_on || "Not yet" }))))) : h("p", { class: "empty", text: "Nothing approved yet." }),
       last && !last.published_on ? h("div", { class: "actions", style: "margin-top:14px" }, h("span", { class: "muted", text: "Pasted it into Seller Central on" }),
         h("div", { style: "width:170px" }, pubDate),
-        h("button", { class: "btn primary", onclick: e => busy(e.target, "Saving…", async () => {
+        h("button", { class: "btn primary", onclick: e => busy(e.currentTarget, "Saving…", async () => {
           try { await post(`/api/products/${slug}/published`, { date: pubDate.value }); toast("Marked as published"); reload(); } catch (err) { toast(err.message, true); }
         }) }, "Mark as published")) : null));
     const labels = { sessions: "Sessions", page_views: "Page views", units_ordered: "Units ordered", conversion_pct: "Conversion %",
@@ -856,7 +971,7 @@
         h("thead", {}, h("tr", {}, ["Date", "Version", "Sessions", "Units", "Conversion", "Rating", "Reviews"].map(t => h("th", { text: t })))),
         h("tbody", {}, d.metrics.map(m => h("tr", {}, [m.date, m.listing_version, m.sessions, m.units_ordered, m.conversion_pct, m.rating, m.review_count].map(x => h("td", { class: "num", text: x || "" })))))) : null,
       form,
-      h("button", { class: "btn primary", onclick: e => busy(e.target, "Saving…", async () => {
+      h("button", { class: "btn primary", onclick: e => busy(e.currentTarget, "Saving…", async () => {
         const vals = Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.value]));
         try { await post(`/api/products/${slug}/metrics`, vals); toast("Saved"); reload(); } catch (err) { toast(err.message, true); }
       }) }, "Save numbers")));
@@ -878,12 +993,14 @@
     const inputs = {};
     const claims = (card.claims_with_proof || []).map(c => ({ ...c }));
     const claimBox = h("div");
+    // Adding or removing a claim is a click, not typing: send a change event so the product page counts it as unsaved.
+    const edited = () => { drawClaims(); claimBox.dispatchEvent(new Event("change", { bubbles: true })); };
     const drawClaims = () => claimBox.replaceChildren(...claims.map((c, i) => h("div", { class: "grid2" },
       h("label", { class: "field" }, h("span", { text: "Claim" }), h("input", { type: "text", value: c.claim, oninput: e => { c.claim = e.target.value; } })),
       h("label", { class: "field" }, h("span", { text: "Proof document" }), h("div", { class: "actions", style: "margin:0;flex-wrap:nowrap" },
         h("input", { type: "text", value: c.proof, placeholder: "e.g. lab report, March 2026", oninput: e => { c.proof = e.target.value; } }),
-        h("button", { class: "btn small ghost", onclick: () => { claims.splice(i, 1); drawClaims(); } }, "Remove"))))),
-      h("button", { class: "btn small", onclick: () => { claims.push({ claim: "", proof: "" }); drawClaims(); } }, "Add a claim"));
+        h("button", { class: "btn small ghost", onclick: () => { claims.splice(i, 1); edited(); } }, "Remove"))))),
+      h("button", { class: "btn small", onclick: () => { claims.push({ claim: "", proof: "" }); edited(); } }, "Add a claim"));
     drawClaims();
     const el = h("div", {},
       h("div", { class: "grid2" }, FORM_TEXT.map(f => h("label", { class: "field" }, h("span", { text: CARD_LABELS[f] }),
@@ -904,23 +1021,116 @@
     return { el, read };
   }
 
+  // Store and language pickers (S.stores must be loaded). A store the list doesn't know (only possible in a
+  // hand-edited card) stays visible and selected, so saving other fields doesn't drop it without a word.
+  function storePickers(storeVal, langVal) {
+    const known = S.stores.some(s => s.domain === storeVal);
+    const store = h("select", {}, h("option", { value: "", text: "Choose a store" }),
+      S.stores.map(s => h("option", { value: s.domain, text: `${s.domain} (${s.name})` })),
+      storeVal && !known ? h("option", { value: storeVal, text: `${storeVal} (not an Amazon store)` }) : null);
+    store.value = storeVal || "";
+    const lang = h("select", {});
+    let want = langVal || "";
+    lang.addEventListener("change", () => { want = lang.value; });
+    const fillLang = () => {
+      const s = S.stores.find(x => x.domain === store.value);
+      const odd = s && store.value === storeVal && langVal && !s.languages.some(l => l.code === langVal);
+      lang.replaceChildren(h("option", { value: "", text: s ? "Choose a language" : "Choose the store first" }),
+        ...(s ? s.languages.map(l => h("option", { value: l.code, text: l.name })) : []),
+        odd ? h("option", { value: langVal, text: `${langVal} (not used on ${s.domain})` }) : null);
+      lang.value = s && [...lang.options].some(o => o.value === want) ? want : "";
+      lang.disabled = !s;
+    };
+    store.addEventListener("change", fillLang); fillLang();
+    return { store, lang };
+  }
+
+  // What still needs choosing in storePickers, in plain words ("" when both are fine). A blank or unknown store
+  // must never be saved: the product page can't open without a real store.
+  function pickProblem(picks) {
+    const s = S.stores.find(x => x.domain === picks.store.value);
+    if (!s) return "Choose the Amazon store from the list.";
+    if (!s.languages.some(l => l.code === picks.lang.value)) return `Choose the listing language for ${s.domain}.`;
+    return "";
+  }
+
+  // The product page can't open when a hand-edited card names no store, or one Amazon doesn't have. Offer the
+  // store and language pickers on their own (in place of the error), so the seller can fix it here instead of in the file.
+  async function storeFixer(failed, slug, gen) {
+    let products = (S.state && S.state.products) || [];
+    try { products = (await api("/api/state")).products; } catch (e) { /* the last update will do */ }   // the card may have just changed
+    const p = products.find(x => x.slug === slug);
+    if (!p || p.error) return;
+    if (!S.stores) {
+      try { S.stores = await api("/api/stores"); } catch (e) { return; }
+    }
+    if (gen !== S.gen || S.stores.some(s => s.domain === p.store)) return;   // left the page, or the store is fine
+    const picks = storePickers(p.store, p.language);
+    const msg = h("p", { class: "small", style: "color:var(--err)" });
+    failed.replaceWith(h("div", { class: "panel" },
+      h("h3", { text: "Choose the Amazon store" }),
+      h("p", { class: "muted", text: p.store ? `The product card names the store "${p.store}", which isn't one of Amazon's stores, so this page can't open. Choose the store and the listing language, then save.`
+        : "The product card doesn't name an Amazon store, so this page can't open. Choose the store and the listing language, then save." }),
+      h("div", { class: "grid2" },
+        h("label", { class: "field" }, h("span", { text: "Amazon store" }), picks.store, h("small", { text: "The agent never guesses this." })),
+        h("label", { class: "field" }, h("span", { text: "Listing language" }), picks.lang)),
+      msg,
+      h("div", { class: "actions" }, h("button", { class: "btn primary", onclick: e => busy(e.currentTarget, "Saving…", async () => {
+        const problem = pickProblem(picks);
+        if (problem) { msg.textContent = problem; return; }
+        try { await post(`/api/products/${slug}/card`, { card: { store: picks.store.value, language: picks.lang.value } }); }
+        catch (err) { msg.textContent = err.message; return; }
+        toast("Product card saved");
+        if (gen === S.gen) route();   // open the product page again, now with a real store
+      }) }, "Save"))));
+  }
+
   function tabCard(body, d, slug, reload) {
     const f = cardForm(d.card);
-    const msg = h("p", { class: "small" });
+    const msg = h("p", { class: "small", style: "color:var(--warn)", text: d.missing.length ? "Still needed: " + d.missing.join("; ") : "" });
+    const brand = h("input", { type: "text", value: d.card.brand || "" });
+    const where = h("div", { class: "grid2" }, h("p", { class: "muted small", text: "Loading the list of Amazon stores…" }));
+    let picks = null;
+    const showPickers = () => {
+      picks = storePickers(d.card.store, d.card.language);
+      where.replaceChildren(
+        h("label", { class: "field" }, h("span", { text: "Amazon store" }), picks.store, h("small", { text: "The agent never guesses this." })),
+        h("label", { class: "field" }, h("span", { text: "Listing language" }), picks.lang));
+    };
+    if (S.stores) showPickers();
+    else api("/api/stores").then(list => { S.stores = list; showPickers(); })
+      .catch(e => where.replaceChildren(h("p", { class: "small", style: "color:var(--err)", text: `Couldn't load the list of stores: ${e.message}` })));
+    const read = () => ({ ...f.read(), brand: brand.value.trim(), ...(picks ? { store: picks.store.value, language: picks.lang.value } : {}) });
     body.append(h("div", { class: "panel" },
       h("p", { class: "muted", text: "The listing writer may only use facts written here. Change anything, then save. The next run rewrites the drafts." }),
+      h("label", { class: "field" }, h("span", { text: CARD_LABELS.brand }), brand, h("small", { text: "Every title starts with it." })),
+      where,
       f.el, msg,
-      h("div", { class: "actions" }, h("button", { class: "btn primary", onclick: e => busy(e.target, "Saving…", async () => {
-        try { const r = await post(`/api/products/${slug}/card`, { card: f.read() }); toast("Product card saved");
-          msg.textContent = r.missing.length ? "Still needed: " + r.missing.join("; ") : ""; msg.style.color = "var(--warn)"; }
-        catch (err) { toast(err.message, true); }
+      h("div", { class: "actions" }, h("button", { class: "btn primary", onclick: e => busy(e.currentTarget, "Saving…", async () => {
+        const problem = [brand.value.trim() ? "" : "Fill in the brand.", picks ? pickProblem(picks) : ""].filter(Boolean).join(" ");
+        if (problem) { msg.textContent = problem; msg.style.color = "var(--err)"; return; }
+        try { await post(`/api/products/${slug}/card`, { card: read() }); }
+        catch (err) { toast(err.message, true); return; }
+        toast("Product card saved");
+        await reload();   // shows the saved card, what's still needed, and any results that were waiting behind the note
       }) }, "Save product card"))));
   }
 
   // ---------------- new product wizard
   async function pageNew(root) {
     crumb({ text: "Products", href: "#/products" }, { text: "New product" });
-    if (!S.stores) S.stores = await api("/api/stores");
+    const gen = S.gen;
+    if (!S.stores) {
+      let list;
+      try { list = await api("/api/stores"); }
+      catch (e) {
+        if (gen === S.gen) root.append(h("div", { class: "panel" }, h("p", { text: `Couldn't load the list of Amazon stores: ${e.message}` }),
+          h("button", { class: "btn", onclick: () => route() }, "Try again")));
+        return;
+      }
+      S.stores = list;
+      if (gen !== S.gen) return;   // the seller already went to another page
+    }
     const card = { brand: "", product_name: "", store: "", language: "", claims_with_proof: [] };
     let step = 1;
     const wrap = h("div", { style: "max-width:760px" });
@@ -931,16 +1141,7 @@
     const one = () => {
       const brand = h("input", { type: "text", value: card.brand, placeholder: "e.g. Trailo" });
       const name = h("input", { type: "text", value: card.product_name, placeholder: "e.g. Steel bottle 750 ml" });
-      const store = h("select", {}, h("option", { value: "", text: "Choose a store" }),
-        S.stores.map(s => h("option", { value: s.domain, selected: s.domain === card.store ? true : null, text: `${s.domain} (${s.name})` })));
-      const lang = h("select", {});
-      const fillLang = () => {
-        const s = S.stores.find(x => x.domain === store.value);
-        lang.replaceChildren(h("option", { value: "", text: s ? "Choose a language" : "Choose the store first" }),
-          ...(s ? s.languages.map(l => h("option", { value: l.code, selected: l.code === card.language ? true : null, text: l.name })) : []));
-        lang.disabled = !s;
-      };
-      store.addEventListener("change", fillLang); fillLang();
+      const { store, lang } = storePickers(card.store, card.language);
       const msg = h("p", { class: "small", style: "color:var(--err)" });
       wrap.replaceChildren(stepsBar(), h("div", { class: "panel" },
         h("label", { class: "field" }, h("span", { text: "Brand" }), brand, h("small", { text: "Exactly as registered in Brand Registry. Every title starts with it." })),
@@ -964,7 +1165,7 @@
           h("small", { text: "Write it any way you like. Sonnet sorts it into the product card; you check every field next." })),
         msg,
         h("div", { class: "actions" },
-          h("button", { class: "btn primary", disabled: S.state.key.set ? null : true, onclick: e => busy(e.target, "Sonnet is sorting your notes…", async () => {
+          h("button", { class: "btn primary", disabled: S.state.key.set ? null : true, onclick: e => busy(e.currentTarget, "Sonnet is sorting your notes…", async () => {
             try {
               const r = await post("/api/products/extract", { notes: notes.value, language: card.language });
               const f = r.fields;
@@ -988,7 +1189,7 @@
         h("div", { class: "panel" }, h("p", { class: "muted", text: `${card.brand} on ${card.store}. Check each field; the listing can only use what's here.` }),
           f.el, msg,
           h("div", { class: "actions" },
-            h("button", { class: "btn primary", onclick: e => busy(e.target, "Saving…", async () => {
+            h("button", { class: "btn primary", onclick: e => busy(e.currentTarget, "Saving…", async () => {
               try {
                 const r = await post("/api/products", { card: { ...card, ...f.read() } });
                 toast("Product saved");
@@ -1019,6 +1220,7 @@
   // ---------------- agent page
   async function pageAgent(root) {
     crumb({ text: "Agent" });
+    const gen = S.gen;
     const head = h("div", { class: "page-head" });
     const body = h("div");
     root.append(head, body);
@@ -1031,7 +1233,8 @@
     };
     const draw = async () => {
       let a;
-      try { a = await api("/api/agent"); } catch (e) { body.replaceChildren(h("p", { text: e.message })); return; }
+      try { a = await api("/api/agent"); } catch (e) { if (gen === S.gen) body.replaceChildren(h("p", { text: e.message })); return; }
+      if (gen !== S.gen) return;
       const auto = a.automation;
       body.replaceChildren(
         h("div", { class: "cols", style: "margin-top:0" },
@@ -1067,6 +1270,7 @@
           h("div", { class: "seeds" }, a.no_ai_work.map(t => h("span", { class: "tag", text: t })))));
     };
     drawHead(); await draw();
+    if (gen !== S.gen) return;   // the seller went to another page meanwhile: leave its live updates alone
     let lastCalls = S.state.budget.by_model.reduce((n, m) => n + m.calls, 0);
     S.live = () => {
       drawHead();
@@ -1075,18 +1279,20 @@
     };
   }
 
+  // Redrawn whenever state.amazon changes (keys saved or removed, store chosen); live() checks that.
   function amazonPanel() {
-    const az = S.state.amazon;
     const box = h("div", { class: "panel" });
+    const out = h("div", { class: "small muted" });   // "Your stores" from Test connection; kept across redraws
     const draw = () => {
       const a = S.state.amazon;
+      box.dataset.sig = JSON.stringify(a);
+      if (!a.connected) out.replaceChildren();
       const id = h("input", { type: "text", placeholder: "amzn1.application-oa2-client…", autocomplete: "off" });
       const secret = h("input", { type: "password", autocomplete: "off" });
       const token = h("input", { type: "password", placeholder: "Atzr|…", autocomplete: "off" });
       const region = h("select", {}, [["", "Choose"], ["na", "North America (US, CA, MX, BR)"], ["eu", "Europe, Middle East, India, Africa"], ["fe", "Far East (JP, AU, SG)"]]
         .map(([v, t]) => h("option", { value: v, selected: a.region === v ? true : null, text: t })));
       const market = h("input", { type: "text", value: a.marketplace_id || "", placeholder: "Use Test connection to see your store IDs" });
-      const out = h("div", { class: "small muted" });
       box.replaceChildren(h("h2", { text: "Amazon connection (read-only)" }),
         h("p", { class: "muted", text: "Optional. With your SP-API private-developer keys, the agent fetches Search Query Performance for your ASINs every week by itself. It only reads; it never changes anything on Amazon." }),
         a.connected ? h("div", { class: "actions", style: "margin-bottom:12px" }, h("span", { class: "tag ok" }, icon("check"), "Connected"),
@@ -1098,22 +1304,24 @@
           h("label", { class: "field" }, h("span", { text: "Region" }), region),
           h("label", { class: "field" }, h("span", { text: "Store (marketplace ID)" }), market)),
         h("div", { class: "actions" },
-          h("button", { class: "btn primary", onclick: e => busy(e.target, "Saving…", async () => {
+          h("button", { class: "btn primary", onclick: e => busy(e.currentTarget, "Saving…", async () => {
             try { await post("/api/amazon/keys", { client_id: id.value, client_secret: secret.value, refresh_token: token.value, region: region.value, marketplace_id: market.value });
               toast("Amazon keys saved in the secure store"); } catch (err) { toast(err.message, true); } }) }, a.connected ? "Replace keys" : "Save keys"),
-          a.connected ? h("button", { class: "btn", onclick: e => busy(e.target, "Testing…", async () => {
+          a.connected ? h("button", { class: "btn", onclick: e => busy(e.currentTarget, "Testing…", async () => {
             try { const r = await post("/api/amazon/test");
               out.replaceChildren(h("div", { text: "Your stores:" }), ...r.marketplaces.map(m => h("div", {},
-                h("button", { class: "btn small ghost", onclick: async () => { await post("/api/settings", { spapi_marketplace_id: m.id }); toast(`Store set to ${m.domain || m.name}`); } }, "Use"),
+                h("button", { class: "btn small ghost", onclick: e => busy(e.currentTarget, "…", async () => {
+                  try { await post("/api/settings", { spapi_marketplace_id: m.id }); toast(`Store set to ${m.domain || m.name}`); }
+                  catch (err) { toast(err.message, true); } }) }, "Use"),
                 ` ${m.domain || m.name} (${m.id})${m.active ? "" : ", not active"}`)));
             } catch (err) { toast(err.message, true); } }) }, "Test connection") : null,
-          a.connected ? h("button", { class: "btn ghost danger", onclick: async () => { await post("/api/amazon/remove"); toast("Amazon keys removed"); } }, "Remove") : null),
+          a.connected ? h("button", { class: "btn ghost danger", onclick: e => busy(e.currentTarget, "Removing…", async () => {
+            try { await post("/api/amazon/remove"); toast("Amazon keys removed"); } catch (err) { toast(err.message, true); } }) }, "Remove") : null),
         out,
         h("p", { class: "faint small", style: "margin-top:10px", text: "Needs the Brand Analytics role on your SP-API app. Ask Seller Support in writing first (see concern C15 in docs)." }));
     };
     draw();
-    box.dataset.sig = JSON.stringify(az);
-    return box;
+    return { el: box, live: () => { if (JSON.stringify(S.state.amazon) !== box.dataset.sig) draw(); } };
   }
 
   // ---------------- settings
@@ -1125,7 +1333,7 @@
       const k = S.state.key;
       const input = h("input", { type: "password", placeholder: "sk-ant-…", autocomplete: "off", spellcheck: "false", "aria-label": "New API key" });
       const msg = h("p", { class: "small" });
-      const saveBtn = h("button", { class: "btn primary", onclick: e => busy(e.target, "Testing the key…", async () => {
+      const saveBtn = h("button", { class: "btn primary", onclick: e => busy(e.currentTarget, "Testing the key…", async () => {
         msg.textContent = "";
         try { const r = await post("/api/key", { key: input.value, test: true }); toast(`Key saved in ${r.store}`); input.value = ""; replace.hidden = true; }
         catch (err) { msg.style.color = "var(--err)"; msg.textContent = err.message; }
@@ -1137,13 +1345,13 @@
           h("span", { class: "tag ok" }, icon("check"), "Key saved"), h("span", { class: "num", text: k.masked }),
           h("span", { class: "muted", text: k.source === "secure store" ? `in ${k.store_name}` : "in the .env file" })) : null,
         k.set ? h("div", { class: "actions" },
-          h("button", { class: "btn", onclick: e => busy(e.target, "Testing…", async () => {
+          h("button", { class: "btn", onclick: e => busy(e.currentTarget, "Testing…", async () => {
             try { await post("/api/key/test"); toast("Connected. The AI service answered."); } catch (err) { toast(err.message, true); }
           }) }, "Test connection"),
           h("button", { class: "btn", onclick: () => { replace.hidden = !replace.hidden; if (!replace.hidden) input.focus(); } }, "Replace key"),
           k.source === "secure store" ? h("button", { class: "btn ghost danger", onclick: () => modal("Remove the API key?",
             h("p", { class: "muted", text: "The agent can still read keyword files, but can't sort keywords or write drafts until you add a key again." }),
-            [{ text: "Cancel" }, { text: "Remove key", cls: "primary", run: async close => { await post("/api/key/delete"); close(); toast("Key removed"); } }]) }, "Remove") : null) : null,
+            [{ text: "Cancel" }, { text: "Remove key", cls: "primary", busy: "Removing…", run: async close => { await post("/api/key/delete"); close(); toast("Key removed"); } }]) }, "Remove") : null) : null,
         replace, msg,
         !k.secure_store ? h("p", { class: "small", style: "color:var(--warn)", text: "This computer has no secure key store, so the key has to go in the .env file (LLM_API_KEY=...). On Windows, Credential Manager is used." }) : null);
     };
@@ -1191,6 +1399,19 @@
     const schedText = h("span", { class: "muted" });
     const schedTime = h("input", { type: "time", value: "02:30", style: "width:130px" });
     const sandboxW = st.sandbox.worker;
+    const amazon = amazonPanel();
+    // The worker's allowed hosts can change (Amazon keys saved or removed), so this line follows the live state.
+    const netLine = h("span");
+    const pauseBox = h("div");
+    let pausedNow = null;
+    const drawPause = () => {   // follows state.paused, so the button flips as soon as the agent reports it
+      pausedNow = S.state.paused;
+      pauseBox.replaceChildren(pausedNow
+        ? h("button", { class: "btn primary", onclick: e => busy(e.currentTarget, "Resuming…", async () => {
+          try { await post("/api/resume"); toast("Resumed"); } catch (err) { toast(err.message, true); } }) }, "Resume")
+        : h("button", { class: "btn", onclick: e => busy(e.currentTarget, "Pausing…", async () => {
+          try { await post("/api/pause"); toast("Paused"); } catch (err) { toast(err.message, true); } }) }, "Pause the agent"));
+    };
     const theme = localStorage.getItem("theme") || "dark";
 
     root.append(h("div", { class: "page-head" }, h("div", {}, h("h1", { text: "Settings" }), h("p", { text: "Changes apply to the next run." }))),
@@ -1201,7 +1422,7 @@
           h("span", {}, h("b", { text: "Don't wait for me" }), h("span", { class: "muted small", text: "Turns on everything below." }))),
         AUTO_KEYS.map(k => h("label", { class: "check", style: "margin-left:26px" }, autoBoxes[k],
           h("span", {}, h("b", { text: AUTO_TEXT[k][0] }), h("span", { class: "muted small", text: AUTO_TEXT[k][1] })))),
-        h("div", { class: "actions" }, h("button", { class: "btn primary", onclick: e => saveSettings(e.target,
+        h("div", { class: "actions" }, h("button", { class: "btn primary", onclick: e => saveSettings(e.currentTarget,
           Object.fromEntries(AUTO_KEYS.map(k => [k, autoBoxes[k].checked])), "Automation saved") }, "Save automation"),
           h("a", { href: "#/agent", class: "small" }, "See what the agent does by itself")),
         h("p", { class: "faint small", style: "margin-top:12px", text: "Always waits for you: downloading files from Seller Central, naming proof for claims, and anything that changes your Amazon listing." })),
@@ -1212,44 +1433,49 @@
           h("span", { class: "muted small", text: "Looks in the folder below for new keyword reports and adds them to the right product. Files it can't place wait on the Home page." }))),
         h("label", { class: "field" }, h("span", { text: "Folder to watch" }), watchFolder, h("small", { text: `Leave empty for your Downloads folder (${cfg.watch_dir}).` })),
         h("div", { class: "actions" },
-          h("button", { class: "btn primary", onclick: e => saveSettings(e.target, { batch_mode: batchSel.value, watch_downloads: watchBox.checked, watch_folder: watchFolder.value }) }, "Save"),
-          h("button", { class: "btn", onclick: e => busy(e.target, "Looking…", async () => {
-            try { const r = await post("/api/inbox/scan"); toast(`Checked ${r.folder}: ${r.added} added, ${r.inbox} waiting for you`); } catch (err) { toast(err.message, true); } }) }, "Check the folder now")),
+          h("button", { class: "btn primary", onclick: e => saveSettings(e.currentTarget, { batch_mode: batchSel.value, watch_downloads: watchBox.checked, watch_folder: watchFolder.value }) }, "Save"),
+          h("button", { class: "btn", onclick: e => busy(e.currentTarget, "Looking…", async () => {
+            try {
+              const r = await post("/api/inbox/scan");
+              let waiting = r.inbox;   // new ones only; the Home page lists every file still waiting
+              try { waiting = ((await api("/api/state")).inbox || []).length; } catch { /* keep the scan's count */ }
+              toast(`Checked ${r.folder}: ${r.added} added. ${waiting === 1 ? "1 file is" : `${waiting} files are`} waiting for you on the Home page.`);
+            } catch (err) { toast(err.message, true); } }) }, "Check the folder now")),
         h("label", { class: "check", style: "margin-top:16px" }, alertsBox, h("span", {}, h("b", { text: "Desktop alerts" }),
           h("span", { class: "muted small", text: "A pop-up when a run finishes or something needs you, while this page is open in your browser." })))),
-      amazonPanel(),
+      amazon.el,
       h("div", { class: "panel" }, h("h2", { text: "AI models" }),
         h("p", { class: "muted", text: "Only Haiku, Sonnet and Opus can be chosen. Fable models are blocked." }),
         h("div", { class: "grid2" },
           h("label", { class: "field" }, h("span", { text: "Sorting and grouping keywords" }), mFast, h("small", { text: "Many small jobs. Haiku is the cheapest." })),
           h("label", { class: "field" }, h("span", { text: "Writing" }), mMain, h("small", { text: "Product card, seed terms and the 3 drafts." })),
           h("label", { class: "field" }, h("span", { text: "Hard cases and final review" }), mStrong, h("small", { text: "Last repair attempt and one review per draft set." }))),
-        h("button", { class: "btn primary", onclick: e => saveSettings(e.target, { model_fast: mFast.value, model_main: mMain.value, model_strong: mStrong.value }) }, "Save models")),
+        h("button", { class: "btn primary", onclick: e => saveSettings(e.currentTarget, { model_fast: mFast.value, model_main: mMain.value, model_strong: mStrong.value }) }, "Save models")),
       h("div", { class: "panel" }, h("h2", { text: "Spending limits" }),
         h("p", { class: "muted", text: `Before every AI call the agent books the most it could cost. If that would pass a limit, the call isn't sent. The total can never be more than $${st.budget.ceiling}.` }),
         h("div", { class: "grid2" },
           h("label", { class: "field" }, h("span", { text: "Total limit (US dollars)" }), total),
           h("label", { class: "field" }, h("span", { text: "Daily limit (US dollars)" }), daily)),
-        h("button", { class: "btn primary", onclick: e => saveSettings(e.target, { budget_total_usd: total.value, budget_daily_usd: daily.value }, "Limits saved") }, "Save limits")),
+        h("button", { class: "btn primary", onclick: e => saveSettings(e.currentTarget, { budget_total_usd: total.value, budget_daily_usd: daily.value }, "Limits saved") }, "Save limits")),
       h("div", { class: "panel" }, h("h2", { text: "What the AI model sees" }),
         h("label", { class: "check" }, share, h("span", {}, h("b", { text: "Send keyword text to the AI model" }),
           h("span", { class: "muted small", text: "Only the words of each search term, never search volumes or ranks. Off means simpler word-matching and weaker drafts." }))),
         h("label", { class: "check" }, review, h("span", {}, h("b", { text: "Final review of every draft set" }),
           h("span", { class: "muted small", text: "The hard-case model checks the 3 drafts against your product card. Usually 5 to 15 cents." }))),
-        h("button", { class: "btn", onclick: e => saveSettings(e.target, { share_keyword_text: share.checked, strong_review: review.checked }) }, "Save")),
+        h("button", { class: "btn", onclick: e => saveSettings(e.currentTarget, { share_keyword_text: share.checked, strong_review: review.checked }) }, "Save")),
       h("div", { class: "panel" }, h("h2", { text: "Schedule" }),
         st.schedule.available ? h("div", {},
           h("p", { class: "muted", text: "Windows runs the agent every night and 5 minutes after you log on, and catches up on missed runs." }),
           h("div", { class: "actions" }, h("span", {}, "Every night at"), schedTime,
-            h("button", { class: "btn primary", onclick: e => busy(e.target, "Setting up…", async () => {
+            h("button", { class: "btn primary", onclick: e => busy(e.currentTarget, "Setting up…", async () => {
               try { await post("/api/schedule", { install: true, time: schedTime.value }); toast("Schedule saved"); } catch (err) { toast(err.message, true); } }) }, "Save schedule"),
-            h("button", { class: "btn ghost", onclick: e => busy(e.target, "Removing…", async () => {
+            h("button", { class: "btn ghost", onclick: e => busy(e.currentTarget, "Removing…", async () => {
               try { await post("/api/schedule", { install: false }); toast("Schedule removed"); } catch (err) { toast(err.message, true); } }) }, "Remove")),
           h("p", { style: "margin-top:10px" }, schedText)) : h("p", { class: "muted", text: st.schedule.text })),
       h("div", { class: "panel" }, h("h2", { text: "Sandbox" }),
         h("p", { class: "muted", text: "The agent's work runs in a separate locked-down process. These limits switch on when it starts and can't be switched off from inside." }),
         h("ul", { class: "promise" },
-          h("li", {}, icon("shield"), `Internet: only ${sandboxW.network.join(", ")}. Every other address is refused.`),
+          h("li", {}, icon("shield"), netLine),
           h("li", {}, icon("shield"), `Files: it can only write inside ${sandboxW.files}.`),
           h("li", {}, icon("shield"), "Programs: it can't start any other program."),
           h("li", {}, icon("shield"), "No logging in to Seller Central and no scraping, ever."))),
@@ -1257,12 +1483,15 @@
         h("div", { class: "actions" }, ["dark", "light"].map(t => h("button", { class: "btn" + (t === theme ? " primary" : ""), onclick: () => { setTheme(t); route(); } }, t === "dark" ? "Dark" : "Light")))),
       h("div", { class: "panel" }, h("h2", { text: "Pause" }),
         h("p", { class: "muted", text: "Pausing stops the agent at the next safe point. Everything done so far is kept, and it continues from the same place when you resume." }),
-        st.paused ? h("button", { class: "btn primary", onclick: async () => { await post("/api/resume"); toast("Resumed"); route(); } }, "Resume")
-          : h("button", { class: "btn", onclick: async () => { await post("/api/pause"); toast("Paused"); route(); } }, "Pause the agent")));
+        pauseBox));
     const live = () => {
       schedText.textContent = S.state.schedule.text;
       const sig = JSON.stringify(S.state.key);
       if (sig !== keySig) { keySig = sig; drawKey(); }
+      amazon.live();
+      const hosts = workerHosts();
+      netLine.textContent = hosts.length ? `Internet: only ${hosts.join(", ")}. Every other address is refused.` : "Internet: every address is refused.";
+      if (S.state.paused !== pausedNow) drawPause();
     };
     live(); S.live = live;
   }
@@ -1270,6 +1499,10 @@
   // ------------------------------------------------------------------ theme + boot
   function setTheme(t) { document.documentElement.dataset.theme = t; localStorage.setItem("theme", t); }
   setTheme(localStorage.getItem("theme") || "dark");
+  // A file dropped outside the drop zones would make the browser open it and leave the control panel.
+  const isFileDrag = e => Boolean(e.dataTransfer) && [...e.dataTransfer.types].includes("Files");
+  window.addEventListener("dragover", e => { if (isFileDrag(e)) e.preventDefault(); });
+  window.addEventListener("drop", e => { if (isFileDrag(e)) e.preventDefault(); });
   hydrateIcons();
   connect();
 })();
